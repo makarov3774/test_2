@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Booking, HotelPhoto, Review
+from app.models import Booking, HotelPhoto, PromoCode, Review
 
 _code_counter = itertools.count(1)
 
@@ -34,6 +34,12 @@ async def _make_booking(
     rooms_count: int = 1,
     guests: int = 2,
     code: str | None = None,
+    base_subtotal: Decimal | str | float | None = None,
+    subtotal: Decimal | str | float | None = None,
+    discount_amount: Decimal | str | float | None = None,
+    promo_code: str | None = None,
+    promo_code_id: int | None = None,
+    daily_prices: list[dict] | None = None,
 ) -> Booking:
     nights = (check_out - check_in).days
     if price_per_night is None:
@@ -43,22 +49,35 @@ async def _make_booking(
             Decimal(str(price_per_night)) * Decimal(nights) * Decimal(rooms_count)
         )
     created = created_at or datetime.now(UTC)
-    booking = Booking(
-        code=code or _next_code(),
-        user_id=user.id,
-        hotel_id=hotel.id,
-        room_type_id=room_type.id,
-        check_in=check_in,
-        check_out=check_out,
-        nights=nights,
-        guests=guests,
-        rooms_count=rooms_count,
-        price_per_night=Decimal(str(price_per_night)),
-        total_price=Decimal(str(total_price)),
-        status=status,
-        created_at=created,
-        cancelled_at=created if status == "cancelled" else None,
-    )
+    booking_kwargs: dict = {
+        "code": code or _next_code(),
+        "user_id": user.id,
+        "hotel_id": hotel.id,
+        "room_type_id": room_type.id,
+        "check_in": check_in,
+        "check_out": check_out,
+        "nights": nights,
+        "guests": guests,
+        "rooms_count": rooms_count,
+        "price_per_night": Decimal(str(price_per_night)),
+        "total_price": Decimal(str(total_price)),
+        "status": status,
+        "created_at": created,
+        "cancelled_at": created if status == "cancelled" else None,
+    }
+    if base_subtotal is not None:
+        booking_kwargs["base_subtotal"] = Decimal(str(base_subtotal))
+    if subtotal is not None:
+        booking_kwargs["subtotal"] = Decimal(str(subtotal))
+    if discount_amount is not None:
+        booking_kwargs["discount_amount"] = Decimal(str(discount_amount))
+    if promo_code is not None:
+        booking_kwargs["promo_code"] = promo_code
+    if promo_code_id is not None:
+        booking_kwargs["promo_code_id"] = promo_code_id
+    if daily_prices is not None:
+        booking_kwargs["daily_prices"] = daily_prices
+    booking = Booking(**booking_kwargs)
     db_session.add(booking)
     await db_session.commit()
     await db_session.refresh(booking)
@@ -375,6 +394,97 @@ async def test_list_owner_bookings_pagination_sorting_filters_and_fields(
     assert item["can_review"] is False
 
 
+async def test_list_owner_bookings_pricing_fields_and_legacy_daily_prices(
+    client,
+    db_session,
+    make_user,
+    make_hotel,
+    make_room_type,
+    auth_headers,
+) -> None:
+    owner = await make_user(role="owner")
+    guest = await make_user(role="guest")
+    hotel = await make_hotel(owner=owner)
+    room_type = await make_room_type(hotel, price_per_night=Decimal("1000.00"))
+    check_in = datetime.now(UTC).date() + timedelta(days=2)
+    check_out = check_in + timedelta(days=2)
+    base = datetime.now(UTC) - timedelta(hours=1)
+
+    stored_daily_prices = [
+        {
+            "date": check_in.isoformat(),
+            "base_price": 1000.0,
+            "price_per_night": 1500.0,
+            "seasonal_price_id": 7,
+            "seasonal_label": "Высокий сезон",
+        },
+        {
+            "date": (check_in + timedelta(days=1)).isoformat(),
+            "base_price": 1000.0,
+            "price_per_night": 1000.0,
+            "seasonal_price_id": None,
+            "seasonal_label": None,
+        },
+    ]
+    seasonal_booking = await _make_booking(
+        db_session,
+        user=guest,
+        hotel=hotel,
+        room_type=room_type,
+        check_in=check_in,
+        check_out=check_out,
+        created_at=base,
+        price_per_night=1250,
+        total_price=2250,
+        base_subtotal=2000,
+        subtotal=2500,
+        discount_amount=250,
+        promo_code="SUMMER10",
+        daily_prices=stored_daily_prices,
+    )
+    legacy_booking = await _make_booking(
+        db_session,
+        user=guest,
+        hotel=hotel,
+        room_type=room_type,
+        check_in=check_in,
+        check_out=check_out,
+        created_at=base + timedelta(minutes=1),
+        price_per_night=1000,
+        total_price=2000,
+    )
+
+    response = await client.get(
+        f"/api/v1/owner/bookings?hotel_id={hotel.id}", headers=auth_headers(owner)
+    )
+    assert response.status_code == 200
+    items = response.json()["items"]
+    assert [item["id"] for item in items] == [legacy_booking.id, seasonal_booking.id]
+
+    legacy_item = items[0]
+    assert legacy_item["base_subtotal"] == 0.0
+    assert legacy_item["subtotal"] == 0.0
+    assert legacy_item["discount_amount"] == 0.0
+    assert legacy_item["promo_code"] is None
+    assert legacy_item["daily_prices"] == [
+        {
+            "date": (check_in + timedelta(days=index)).isoformat(),
+            "base_price": 1000.0,
+            "price_per_night": 1000.0,
+            "seasonal_price_id": None,
+            "seasonal_label": None,
+        }
+        for index in range(2)
+    ]
+
+    seasonal_item = items[1]
+    assert seasonal_item["base_subtotal"] == 2000.0
+    assert seasonal_item["subtotal"] == 2500.0
+    assert seasonal_item["discount_amount"] == 250.0
+    assert seasonal_item["promo_code"] == "SUMMER10"
+    assert seasonal_item["daily_prices"] == stored_daily_prices
+
+
 # ---------------------------------------------------------------------------
 # PATCH /owner/bookings/{id}
 # ---------------------------------------------------------------------------
@@ -452,6 +562,145 @@ async def test_cancel_owner_booking_success_idempotent_and_availability(
         "/api/v1/owner/bookings?status=cancelled", headers=headers
     )
     assert response.json()["total"] == 1
+
+
+async def test_cancel_owner_booking_decrements_promo_used_count(
+    client,
+    db_session,
+    make_user,
+    make_hotel,
+    make_room_type,
+    auth_headers,
+) -> None:
+    owner = await make_user(role="owner")
+    guest = await make_user(role="guest")
+    hotel = await make_hotel(owner=owner)
+    room_type = await make_room_type(hotel)
+    today = datetime.now(UTC).date()
+    check_in = today + timedelta(days=1)
+    check_out = check_in + timedelta(days=2)
+
+    promo = PromoCode(
+        hotel_id=hotel.id,
+        code="OWNER10",
+        discount_type="percent",
+        discount_value=Decimal("10.00"),
+        valid_from=today - timedelta(days=1),
+        valid_until=today + timedelta(days=30),
+        used_count=2,
+    )
+    zero_promo = PromoCode(
+        hotel_id=hotel.id,
+        code="OWNER0",
+        discount_type="fixed",
+        discount_value=Decimal("100.00"),
+        valid_from=today - timedelta(days=1),
+        valid_until=today + timedelta(days=30),
+        used_count=0,
+    )
+    deleted_promo = PromoCode(
+        hotel_id=hotel.id,
+        code="DELETED",
+        discount_type="percent",
+        discount_value=Decimal("5.00"),
+        valid_from=today - timedelta(days=1),
+        valid_until=today + timedelta(days=30),
+        used_count=1,
+    )
+    db_session.add_all([promo, zero_promo, deleted_promo])
+    await db_session.commit()
+    await db_session.refresh(promo)
+    await db_session.refresh(zero_promo)
+    await db_session.refresh(deleted_promo)
+
+    booking = await _make_booking(
+        db_session,
+        user=guest,
+        hotel=hotel,
+        room_type=room_type,
+        check_in=check_in,
+        check_out=check_out,
+        promo_code="OWNER10",
+        promo_code_id=promo.id,
+        base_subtotal=2000,
+        subtotal=2000,
+        discount_amount=200,
+        total_price=1800,
+    )
+    zero_booking = await _make_booking(
+        db_session,
+        user=guest,
+        hotel=hotel,
+        room_type=room_type,
+        check_in=check_in,
+        check_out=check_out,
+        promo_code="OWNER0",
+        promo_code_id=zero_promo.id,
+        base_subtotal=2000,
+        subtotal=2000,
+        discount_amount=100,
+        total_price=1900,
+    )
+    deleted_booking = await _make_booking(
+        db_session,
+        user=guest,
+        hotel=hotel,
+        room_type=room_type,
+        check_in=check_in,
+        check_out=check_out,
+        promo_code="DELETED",
+        promo_code_id=deleted_promo.id,
+        base_subtotal=2000,
+        subtotal=2000,
+        discount_amount=100,
+        total_price=1900,
+    )
+
+    headers = auth_headers(owner)
+    response = await client.patch(
+        f"/api/v1/owner/bookings/{booking.id}",
+        json={"status": "cancelled"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["promo_code"] == "OWNER10"
+    await db_session.refresh(promo)
+    assert promo.used_count == 1
+
+    # Repeated cancel must be idempotent and must not decrement again.
+    response = await client.patch(
+        f"/api/v1/owner/bookings/{booking.id}",
+        json={"status": "cancelled"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    await db_session.refresh(promo)
+    assert promo.used_count == 1
+
+    # used_count never drops below zero.
+    response = await client.patch(
+        f"/api/v1/owner/bookings/{zero_booking.id}",
+        json={"status": "cancelled"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    await db_session.refresh(zero_promo)
+    assert zero_promo.used_count == 0
+
+    # Deleted promo code: FK sets promo_code_id to NULL; cancel still succeeds.
+    await db_session.delete(deleted_promo)
+    await db_session.commit()
+    db_session.expire_all()
+    await db_session.refresh(deleted_booking)
+    assert deleted_booking.promo_code_id is None
+    response = await client.patch(
+        f"/api/v1/owner/bookings/{deleted_booking.id}",
+        json={"status": "cancelled"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "cancelled"
+    assert response.json()["promo_code"] == "DELETED"
 
 
 async def test_patch_owner_booking_errors(
@@ -665,6 +914,165 @@ async def test_stats_revenue_uses_confirmed_bookings_created_in_period(
     assert data90["bookings_count"] == 4
     day_map90 = {entry["date"]: entry["revenue"] for entry in data90["revenue_by_day"]}
     assert day_map90[(today - timedelta(days=40)).isoformat()] == 30000.0
+
+
+async def test_stats_gross_revenue_discounts_and_promo_count(
+    client,
+    db_session,
+    make_user,
+    make_hotel,
+    make_room_type,
+    auth_headers,
+) -> None:
+    owner = await make_user(role="owner")
+    guest = await make_user(role="guest")
+    hotel = await make_hotel(owner=owner)
+    room_type = await make_room_type(hotel, total_units=5)
+    today = datetime.now(UTC).date()
+    now = datetime.now(UTC)
+    check_in = today + timedelta(days=1)
+    check_out = check_in + timedelta(days=2)
+
+    # Confirmed in period: seasonal prices + percent promo code.
+    await _make_booking(
+        db_session,
+        user=guest,
+        hotel=hotel,
+        room_type=room_type,
+        check_in=check_in,
+        check_out=check_out,
+        created_at=now,
+        base_subtotal=3000,
+        subtotal=4500,
+        discount_amount=450,
+        total_price=4050,
+        promo_code="SUMMER10",
+    )
+    # Confirmed in period: fixed promo code.
+    await _make_booking(
+        db_session,
+        user=guest,
+        hotel=hotel,
+        room_type=room_type,
+        check_in=check_in,
+        check_out=check_out,
+        created_at=now,
+        base_subtotal=2000,
+        subtotal=2000,
+        discount_amount=500,
+        total_price=1500,
+        promo_code="FIX500",
+    )
+    # Confirmed in period: seasonal price without promo.
+    await _make_booking(
+        db_session,
+        user=guest,
+        hotel=hotel,
+        room_type=room_type,
+        check_in=check_in,
+        check_out=check_out,
+        created_at=now,
+        base_subtotal=1000,
+        subtotal=1200,
+        discount_amount=0,
+        total_price=1200,
+    )
+    # Legacy booking with backfilled subtotal = total_price.
+    await _make_booking(
+        db_session,
+        user=guest,
+        hotel=hotel,
+        room_type=room_type,
+        check_in=check_in,
+        check_out=check_out,
+        created_at=now,
+        base_subtotal=1000,
+        subtotal=1000,
+        discount_amount=0,
+        total_price=1000,
+    )
+    # Legacy row created without the new columns (DB defaults: subtotal 0).
+    await _make_booking(
+        db_session,
+        user=guest,
+        hotel=hotel,
+        room_type=room_type,
+        check_in=check_in,
+        check_out=check_out,
+        created_at=now,
+        total_price=700,
+    )
+    # Cancelled in period -> excluded from revenue/discount/promo stats.
+    await _make_booking(
+        db_session,
+        user=guest,
+        hotel=hotel,
+        room_type=room_type,
+        check_in=check_in,
+        check_out=check_out,
+        created_at=now,
+        status="cancelled",
+        base_subtotal=10000,
+        subtotal=10000,
+        discount_amount=1000,
+        total_price=9000,
+        promo_code="CANCELLED",
+    )
+    # Confirmed outside the 30-day period -> excluded until period=90.
+    await _make_booking(
+        db_session,
+        user=guest,
+        hotel=hotel,
+        room_type=room_type,
+        check_in=check_in,
+        check_out=check_out,
+        created_at=now - timedelta(days=40),
+        base_subtotal=5000,
+        subtotal=5500,
+        discount_amount=500,
+        total_price=5000,
+        promo_code="OLD",
+    )
+
+    headers = auth_headers(owner)
+    response = await client.get("/api/v1/owner/stats?period=30", headers=headers)
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data["gross_revenue"] == 8700.0
+    assert data["discounts_total"] == 950.0
+    assert data["bookings_with_promo_count"] == 2
+    # total_price sum: 4050 + 1500 + 1200 + 1000 + 700 (cancelled/outside excluded).
+    assert data["total_revenue"] == 8450.0
+    day_map = {entry["date"]: entry["revenue"] for entry in data["revenue_by_day"]}
+    assert day_map[today.isoformat()] == 8450.0
+    assert len(data["occupancy_by_hotel"]) == 1
+    hotel_stats = data["occupancy_by_hotel"][0]
+    assert hotel_stats["hotel_id"] == hotel.id
+    assert hotel_stats["hotel_name"] == hotel.name
+    assert hotel_stats["revenue"] == 8450.0
+    assert hotel_stats["bookings_count"] == 6
+    assert data["top_rooms"] == [
+        {
+            "room_id": room_type.id,
+            "room_name": room_type.name,
+            "hotel_name": hotel.name,
+            "bookings_count": 5,
+            "revenue": 8450.0,
+        }
+    ]
+
+    response = await client.get("/api/v1/owner/stats?period=90", headers=headers)
+    assert response.status_code == 200
+    data90 = response.json()
+    assert data90["gross_revenue"] == 14200.0
+    assert data90["discounts_total"] == 1450.0
+    assert data90["bookings_with_promo_count"] == 3
+    assert data90["total_revenue"] == 13450.0
+    day_map90 = {entry["date"]: entry["revenue"] for entry in data90["revenue_by_day"]}
+    assert day_map90[(today - timedelta(days=40)).isoformat()] == 5000.0
+    assert data90["occupancy_by_hotel"][0]["revenue"] == 13450.0
+    assert data90["top_rooms"][0]["revenue"] == 13450.0
 
 
 async def test_stats_revenue_this_month(
@@ -1082,6 +1490,9 @@ async def test_stats_empty_owner(client, make_user, auth_headers) -> None:
     assert data["from_date"] == from_date.isoformat()
     assert data["to_date"] == today.isoformat()
     assert data["total_revenue"] == 0.0
+    assert data["gross_revenue"] == 0.0
+    assert data["discounts_total"] == 0.0
+    assert data["bookings_with_promo_count"] == 0
     assert data["revenue_this_month"] == 0.0
     assert data["bookings_count"] == 0
     assert data["active_bookings_count"] == 0
