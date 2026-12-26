@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { Route, Routes } from 'react-router-dom';
 import { ApiError, deleteRequest, get, patch, post } from '../../api/client';
 import { addDaysISO, todayISO } from '../../lib/format';
-import type { HotelDetail, RoomBlock, RoomType } from '../../types/api';
+import type { HotelDetail, PromoCode, RoomBlock, RoomType, SeasonalPrice } from '../../types/api';
 import { renderWithProviders } from '../../test/render';
 import OwnerHotelEditPage from '../../pages/owner/OwnerHotelEditPage';
 
@@ -37,6 +37,7 @@ const room: RoomType = {
   amenities: ['wifi'],
   available_units: 8,
   total_price: null,
+  has_seasonal_prices: true,
 };
 
 const hotelDetail: HotelDetail = {
@@ -81,6 +82,36 @@ const blocks: RoomBlock[] = [
   },
 ];
 
+const seasonalPrices: SeasonalPrice[] = [
+  {
+    id: 7,
+    room_type_id: 1,
+    start_date: '2027-01-01',
+    end_date: '2027-01-10',
+    price_per_night: 15000,
+    label: 'Новогодние праздники',
+    created_at: '2026-12-26T10:00:00Z',
+    updated_at: '2026-12-26T10:00:00Z',
+  },
+];
+
+const promos: PromoCode[] = [
+  {
+    id: 3,
+    hotel_id: 1,
+    code: 'AUTUMN15',
+    discount_type: 'percent',
+    discount_value: 15,
+    valid_from: addDaysISO(todayISO(), -1),
+    valid_until: addDaysISO(todayISO(), 30),
+    max_uses: 100,
+    used_count: 2,
+    is_active: true,
+    created_at: '2026-12-20T10:00:00Z',
+    updated_at: '2026-12-20T10:00:00Z',
+  },
+];
+
 function renderEditPage() {
   return renderWithProviders(
     <Routes>
@@ -111,6 +142,12 @@ describe('OwnerHotelEditPage', () => {
       if (path === '/owner/rooms/1/blocks') {
         return Promise.resolve(blocks);
       }
+      if (path === '/owner/rooms/1/seasonal-prices') {
+        return Promise.resolve(seasonalPrices);
+      }
+      if (path === '/owner/hotels/1/promos') {
+        return Promise.resolve(promos);
+      }
       return Promise.reject(new Error(`Unexpected GET ${path}`));
     });
   });
@@ -136,6 +173,52 @@ describe('OwnerHotelEditPage', () => {
     expect(screen.getByRole('button', { name: 'Доступность' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Сохранить изменения' })).toBeInTheDocument();
     expect(mockGet).toHaveBeenCalledWith('/owner/hotels/1');
+  });
+
+  it('показывает индикатор сезонных цен, открывает и закрывает менеджер сезонных цен', async () => {
+    const user = userEvent.setup();
+    renderEditPage();
+    await screen.findByRole('heading', { name: 'Гранд Аврора Москва' });
+
+    expect(screen.getByText('Есть сезонные цены')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Сезонные цены' })).toBeInTheDocument();
+    expect(mockGet).not.toHaveBeenCalledWith('/owner/rooms/1/seasonal-prices');
+
+    await user.click(screen.getByRole('button', { name: 'Сезонные цены' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Сезонные цены — Стандарт' });
+
+    expect(mockGet).toHaveBeenCalledWith('/owner/rooms/1/seasonal-prices');
+    expect(await within(dialog).findByText('1 янв. 2027 — 10 янв. 2027')).toBeInTheDocument();
+    expect(within(dialog).getByText('15 000 ₽')).toBeInTheDocument();
+    expect(within(dialog).getByText('Новогодние праздники')).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Закрыть окно' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'Сезонные цены — Стандарт' })).not.toBeInTheDocument();
+    });
+  });
+
+  it('показывает секцию промокодов и открывает форму добавления промокода', async () => {
+    const user = userEvent.setup();
+    renderEditPage();
+    await screen.findByRole('heading', { name: 'Гранд Аврора Москва' });
+
+    expect(screen.getByRole('heading', { name: 'Промокоды' })).toBeInTheDocument();
+    expect(
+      screen.getByText(/Удаление промокода не изменяет уже оформленные брони/),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('AUTUMN15')).toBeInTheDocument();
+    expect(screen.getByText('15%')).toBeInTheDocument();
+    expect(mockGet).toHaveBeenCalledWith('/owner/hotels/1/promos');
+
+    await user.click(screen.getByRole('button', { name: 'Добавить промокод' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Добавить промокод' });
+    expect(within(dialog).getByLabelText(/Код промокода/)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Отмена' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'Добавить промокод' })).not.toBeInTheDocument();
+    });
   });
 
   it('сохраняет изменения отеля через PATCH', async () => {
