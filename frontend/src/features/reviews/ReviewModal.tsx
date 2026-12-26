@@ -14,7 +14,7 @@ import { cn, pluralize } from '../../lib/utils';
 import './reviews.css';
 
 const RATING_VALUES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
-const MIN_COMMENT_LENGTH = 10;
+const MIN_COMMENT_LENGTH = 3;
 const MAX_COMMENT_LENGTH = 2000;
 
 export function reviewRatingLabel(rating: number): string {

@@ -320,15 +320,18 @@ export default function HotelPage() {
         </aside>
       </div>
 
-      <BookingModal
-        open={Boolean(selectedRoom)}
-        onClose={() => setSelectedRoom(null)}
-        hotel={hotel}
-        room={selectedRoom}
-        checkIn={stay.check_in}
-        checkOut={stay.check_out}
-        guests={stay.guests}
-      />
+      {selectedRoom && (
+        <BookingModal
+          key={selectedRoom.id}
+          open
+          onClose={() => setSelectedRoom(null)}
+          hotel={hotel}
+          room={selectedRoom}
+          checkIn={stay.check_in}
+          checkOut={stay.check_out}
+          guests={stay.guests}
+        />
+      )}
     </div>
   );
 }

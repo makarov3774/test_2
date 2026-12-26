@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 
 from fastapi import HTTPException, status
@@ -87,7 +87,7 @@ async def create_review(
             detail="Отзыв можно оставить только после подтверждённого проживания",
         )
 
-    if booking.check_out > date.today():
+    if booking.check_out > datetime.now(UTC).date():
         await session.rollback()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

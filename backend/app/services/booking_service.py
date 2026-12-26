@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import secrets
 import string
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 
 from fastapi import HTTPException, status
@@ -75,7 +75,7 @@ def build_booking_out(booking: Booking) -> BookingOut:
     review_id = booking.review.id if booking.review is not None else None
     can_review = (
         booking.status == "confirmed"
-        and booking.check_out <= date.today()
+        and booking.check_out <= datetime.now(UTC).date()
         and review_id is None
     )
 
@@ -121,7 +121,7 @@ async def create_booking(
             status_code=422,
             detail="Дата заезда должна быть раньше даты выезда",
         )
-    if payload.check_in < date.today():
+    if payload.check_in < datetime.now(UTC).date():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Дата заезда не может быть в прошлом",

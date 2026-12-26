@@ -61,15 +61,15 @@ describe('ReviewModal', () => {
     await user.click(screen.getByRole('button', { name: 'Отправить отзыв' }));
     expect(await screen.findByText('Выберите оценку от 1 до 10')).toBeInTheDocument();
     expect(
-      screen.getByText('Комментарий должен содержать не менее 10 символов'),
+      screen.getByText('Комментарий должен содержать не менее 3 символов'),
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole('radio', { name: 'Оценка 8' }));
-    await user.type(screen.getByLabelText(/^Комментарий/), 'Коротко');
+    await user.type(screen.getByLabelText(/^Комментарий/), 'Да');
     await user.click(screen.getByRole('button', { name: 'Отправить отзыв' }));
 
     expect(
-      await screen.findByText('Комментарий должен содержать не менее 10 символов'),
+      await screen.findByText('Комментарий должен содержать не менее 3 символов'),
     ).toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalled();
   });
