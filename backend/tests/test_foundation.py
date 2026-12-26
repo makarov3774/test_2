@@ -266,7 +266,8 @@ async def test_auth_dependencies_and_stub_errors(client, make_user, auth_headers
 
     guest = await make_user(role="guest")
     response = await client.get("/api/v1/auth/me", headers=auth_headers(guest))
-    assert response.status_code == 501
+    assert response.status_code == 200
+    assert response.json()["role"] == "guest"
 
     response = await client.get("/api/v1/owner/hotels", headers=auth_headers(guest))
     assert response.status_code == 403
