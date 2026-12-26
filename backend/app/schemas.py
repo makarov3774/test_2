@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, date, datetime
 from enum import Enum, IntEnum
+from decimal import Decimal, InvalidOperation
 from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import (
@@ -12,6 +14,7 @@ from pydantic import (
     EmailStr,
     Field,
     PlainSerializer,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -54,6 +57,11 @@ Role = UserRole
 class BookingStatus(str, Enum):
     confirmed = "confirmed"
     cancelled = "cancelled"
+
+
+class PromoDiscountType(str, Enum):
+    percent = "percent"
+    fixed = "fixed"
 
 
 class HotelSort(str, Enum):
@@ -223,6 +231,9 @@ class RoomTypeOut(BaseModel):
     amenities: list[str]
     available_units: int
     total_price: float | None
+    base_total_price: float | None = None
+    average_price_per_night: float | None = None
+    has_seasonal_prices: bool = False
 
 
 class RoomTypeCreateRequest(BaseModel):
@@ -408,6 +419,236 @@ class HotelUpdateRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Seasonal prices / promo codes / pricing
+# ---------------------------------------------------------------------------
+
+
+SEASONAL_LABEL_MAX_LENGTH = 120
+
+
+class SeasonalPriceOut(ORMModel):
+    id: int
+    room_type_id: int
+    start_date: date
+    end_date: date
+    price_per_night: float
+    label: str | None
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+
+
+class SeasonalPriceCreateRequest(BaseModel):
+    start_date: date
+    end_date: date
+    price_per_night: float = Field(ge=0, le=1_000_000)
+    label: str | None = Field(default=None, max_length=SEASONAL_LABEL_MAX_LENGTH)
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _normalize_label(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return value
+
+    @model_validator(mode="after")
+    def _validate_dates(self) -> "SeasonalPriceCreateRequest":
+        if self.start_date >= self.end_date:
+            raise ValueError("Дата начала должна быть раньше даты окончания")
+        return self
+
+
+class SeasonalPriceUpdateRequest(BaseModel):
+    start_date: date | None = None
+    end_date: date | None = None
+    price_per_night: float | None = Field(default=None, ge=0, le=1_000_000)
+    label: str | None = Field(default=None, max_length=SEASONAL_LABEL_MAX_LENGTH)
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _normalize_label(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return value
+
+    @model_validator(mode="after")
+    def _validate_dates(self) -> "SeasonalPriceUpdateRequest":
+        if (
+            self.start_date is not None
+            and self.end_date is not None
+            and self.start_date >= self.end_date
+        ):
+            raise ValueError("Дата начала должна быть раньше даты окончания")
+        return self
+
+
+class PromoCodeOut(ORMModel):
+    id: int
+    hotel_id: int
+    code: str
+    discount_type: PromoDiscountType
+    discount_value: float
+    valid_from: date
+    valid_until: date
+    max_uses: int | None
+    used_count: int
+    is_active: bool
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+
+
+PROMO_CODE_PATTERN = r"^[A-Z0-9_-]{3,32}$"
+PROMO_CODE_ERROR = (
+    "Код должен содержать 3–32 символа: латиница A-Z, цифры, дефис или подчёркивание"
+)
+
+
+def _normalize_and_validate_promo_code(value: object) -> object:
+    if isinstance(value, str):
+        cleaned = value.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9_-]{3,32}", cleaned):
+            raise ValueError(PROMO_CODE_ERROR)
+        return cleaned
+    return value
+
+
+PERCENT_DISCOUNT_ERROR = "Скидка в процентах должна быть больше 0 и не превышать 100"
+FIXED_DISCOUNT_ERROR = (
+    "Фиксированная скидка должна быть больше 0 и не превышать 1 000 000"
+)
+
+
+def _validate_discount_value_early(value: object, info: ValidationInfo) -> object:
+    if value is None:
+        return value
+    discount_type = info.data.get("discount_type")
+    try:
+        numeric = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return value
+    if discount_type == PromoDiscountType.percent:
+        if numeric <= 0 or numeric > 100:
+            raise ValueError(PERCENT_DISCOUNT_ERROR)
+    elif discount_type == PromoDiscountType.fixed:
+        if numeric <= 0 or numeric > 1_000_000:
+            raise ValueError(FIXED_DISCOUNT_ERROR)
+    return value
+
+
+class PromoCodeCreateRequest(BaseModel):
+    code: str = Field(min_length=3, max_length=32, pattern=PROMO_CODE_PATTERN)
+    discount_type: PromoDiscountType
+    discount_value: float = Field(gt=0, le=1_000_000)
+    valid_from: date
+    valid_until: date
+    max_uses: int | None = Field(default=None, ge=1)
+    is_active: bool = True
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def _normalize_code(cls, value: object) -> object:
+        return _normalize_and_validate_promo_code(value)
+
+    @field_validator("discount_value", mode="before")
+    @classmethod
+    def _check_discount_value(cls, value: object, info: ValidationInfo) -> object:
+        return _validate_discount_value_early(value, info)
+
+    @model_validator(mode="after")
+    def _validate_ranges(self) -> "PromoCodeCreateRequest":
+        if self.valid_from > self.valid_until:
+            raise ValueError("Дата начала действия не может быть позже даты окончания")
+        if self.discount_type == PromoDiscountType.percent and self.discount_value > 100:
+            raise ValueError("Скидка в процентах должна быть больше 0 и не превышать 100")
+        if self.discount_type == PromoDiscountType.fixed and self.discount_value > 1_000_000:
+            raise ValueError("Фиксированная скидка должна быть больше 0 и не превышать 1 000 000")
+        return self
+
+
+class PromoCodeUpdateRequest(BaseModel):
+    code: str | None = Field(default=None, min_length=3, max_length=32, pattern=PROMO_CODE_PATTERN)
+    discount_type: PromoDiscountType | None = None
+    discount_value: float | None = Field(default=None, gt=0, le=1_000_000)
+    valid_from: date | None = None
+    valid_until: date | None = None
+    max_uses: int | None = Field(default=None, ge=1)
+    is_active: bool | None = None
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def _normalize_code(cls, value: object) -> object:
+        if value is None:
+            return None
+        return _normalize_and_validate_promo_code(value)
+
+    @field_validator("discount_value", mode="before")
+    @classmethod
+    def _check_discount_value(cls, value: object, info: ValidationInfo) -> object:
+        return _validate_discount_value_early(value, info)
+
+    @model_validator(mode="after")
+    def _validate_ranges(self) -> "PromoCodeUpdateRequest":
+        if (
+            self.valid_from is not None
+            and self.valid_until is not None
+            and self.valid_from > self.valid_until
+        ):
+            raise ValueError("Дата начала действия не может быть позже даты окончания")
+        if self.discount_type is not None and self.discount_value is not None:
+            if (
+                self.discount_type == PromoDiscountType.percent
+                and self.discount_value > 100
+            ):
+                raise ValueError(
+                    "Скидка в процентах должна быть больше 0 и не превышать 100"
+                )
+            if (
+                self.discount_type == PromoDiscountType.fixed
+                and self.discount_value > 1_000_000
+            ):
+                raise ValueError(
+                    "Фиксированная скидка должна быть больше 0 и не превышать 1 000 000"
+                )
+        return self
+
+
+class DailyPriceOut(BaseModel):
+    date: date
+    base_price: float
+    price_per_night: float
+    seasonal_price_id: int | None
+    seasonal_label: str | None
+
+
+class PromoApplicationOut(BaseModel):
+    code: str
+    discount_type: PromoDiscountType
+    discount_value: float
+    discount_amount: float
+
+
+class PriceQuoteOut(BaseModel):
+    room_type_id: int
+    check_in: date
+    check_out: date
+    nights: int
+    rooms_count: int
+    base_price_per_night: float
+    daily_prices: list[DailyPriceOut]
+    base_subtotal: float
+    subtotal: float
+    seasonal_adjustment: float
+    promo: PromoApplicationOut | None
+    discount_amount: float
+    total_price: float
+
+
+# ---------------------------------------------------------------------------
 # Reviews
 # ---------------------------------------------------------------------------
 
@@ -455,6 +696,17 @@ class BookingCreateRequest(BaseModel):
     check_out: date
     guests: int = Field(ge=1)
     rooms_count: int = Field(default=1, ge=1)
+    promo_code: str | None = Field(default=None, max_length=32)
+
+    @field_validator("promo_code", mode="before")
+    @classmethod
+    def _normalize_promo_code(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip().upper()
+            return cleaned or None
+        return value
 
     @model_validator(mode="after")
     def _validate_dates(self) -> "BookingCreateRequest":
@@ -495,6 +747,18 @@ class BookingOut(ORMModel):
     cancelled_at: UTCDateTime | None
     review_id: int | None
     can_review: bool
+    base_subtotal: float = 0.0
+    subtotal: float = 0.0
+    discount_amount: float = 0.0
+    promo_code: str | None = None
+    daily_prices: list[DailyPriceOut] = Field(default_factory=list)
+
+    @field_validator("daily_prices", mode="before")
+    @classmethod
+    def _normalize_daily_prices(cls, value: object) -> object:
+        if value is None:
+            return []
+        return value
 
 
 class OwnerGuestInfo(ORMModel):
@@ -579,6 +843,9 @@ class OwnerStatsResponse(BaseModel):
     bookings_by_status: list[BookingsByStatus]
     occupancy_by_hotel: list[OccupancyByHotel]
     top_rooms: list[TopRoom]
+    gross_revenue: float = 0.0
+    discounts_total: float = 0.0
+    bookings_with_promo_count: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -626,3 +893,8 @@ OwnerBooking = OwnerBookingOut
 OwnerHotelCreateRequest = HotelCreateRequest
 OwnerHotelUpdateRequest = HotelUpdateRequest
 OwnerStats = OwnerStatsResponse
+SeasonalPrice = SeasonalPriceOut
+PromoCode = PromoCodeOut
+DailyPrice = DailyPriceOut
+PromoApplication = PromoApplicationOut
+PriceQuote = PriceQuoteOut

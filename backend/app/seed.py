@@ -20,11 +20,14 @@ from .models import (
     Favorite,
     Hotel,
     HotelPhoto,
+    PromoCode,
     Review,
     RoomType,
+    SeasonalPrice,
     User,
 )
 from .security import hash_password
+from .services.pricing_service import build_daily_prices, calculate_pricing, money
 
 AMENITIES: list[tuple[str, str, str]] = [
     ("wifi", "Wi-Fi", "Wifi"),
@@ -501,6 +504,23 @@ BOOKINGS: list[tuple[str, str, str, str, int, int, str, int | None]] = [
     ("SH-SEED-B025", "anna@stayhub.ru", "Гранд Аврора Москва", "Стандарт", -6, -4, "cancelled", None),
     ("SH-SEED-B026", "guest@stayhub.ru", "Сити Лофт Хотел", "Лофт", 5, 8, "cancelled", None),
     ("SH-SEED-B027", "guest@stayhub.ru", "Гранд Аврора Москва", "Стандарт", 5, 8, "confirmed", None),
+    ("SH-SEED-B028", "anna@stayhub.ru", "Гранд Аврора Москва", "Люкс", 0, 0, "confirmed", None),
+]
+
+# (hotel name, room name, start_date, end_date, price_per_night, label)
+SEASONAL_PRICES: list[tuple[str, str, str, str, str, str]] = [
+    ("Гранд Аврора Москва", "Люкс", "2027-12-25", "2028-01-10", "29000.00", "Новогодние праздники"),
+    ("Гранд Аврора Москва", "Стандарт", "2027-12-25", "2028-01-10", "15000.00", "Новогодние праздники"),
+    ("Сочи Ривьера Резорт", "Стандарт", "2027-05-01", "2027-05-10", "11200.00", "Майские праздники"),
+    ("Сочи Ривьера Резорт", "Семейный", "2027-07-01", "2027-08-31", "17500.00", "Высокий летний сезон"),
+    ("Казань Кремль Отель", "Стандарт", "2027-07-01", "2027-08-31", "4800.00", "Летняя скидка"),
+]
+
+# (code, hotel name, discount_type, discount_value, valid_from, valid_until, max_uses)
+PROMO_CODES: list[tuple[str, str, str, str, str, str, int | None]] = [
+    ("NEWYEAR10", "Гранд Аврора Москва", "percent", "10.00", "2026-01-01", "2028-12-31", None),
+    ("FIX1000", "Сочи Ривьера Резорт", "fixed", "1000.00", "2026-01-01", "2028-12-31", None),
+    ("SUMMER5", "Казань Кремль Отель", "percent", "5.00", "2026-01-01", "2027-09-30", 2),
 ]
 
 REVIEW_COMMENTS: dict[str, str] = {
@@ -683,6 +703,72 @@ async def seed_data(session: AsyncSession, today: date | None = None) -> bool:
         rooms_by_key[key] = room
     await session.flush()
 
+    # Seasonal prices (keyed by room_type_id, start_date, end_date)
+    existing_seasonals_result = await session.execute(select(SeasonalPrice))
+    seasonals_by_key: dict[tuple[int, date, date], SeasonalPrice] = {
+        (seasonal.room_type_id, seasonal.start_date, seasonal.end_date): seasonal
+        for seasonal in existing_seasonals_result.scalars().all()
+    }
+    seasonals_by_room: dict[int, list[SeasonalPrice]] = {}
+    for (
+        hotel_name,
+        room_name,
+        start_raw,
+        end_raw,
+        price,
+        label,
+    ) in SEASONAL_PRICES:
+        hotel = hotels_by_name[hotel_name]
+        room = rooms_by_key[(hotel.id, room_name)]
+        start_date = date.fromisoformat(start_raw)
+        end_date = date.fromisoformat(end_raw)
+        key = (room.id, start_date, end_date)
+        seasonal = seasonals_by_key.get(key)
+        if seasonal is None:
+            seasonal = SeasonalPrice(
+                room_type_id=room.id,
+                start_date=start_date,
+                end_date=end_date,
+                price_per_night=Decimal(price),
+                label=label,
+            )
+            session.add(seasonal)
+            seasonals_by_key[key] = seasonal
+        seasonals_by_room.setdefault(room.id, []).append(seasonal)
+    await session.flush()
+
+    # Promo codes (keyed globally by code)
+    existing_promos_result = await session.execute(select(PromoCode))
+    promos_by_code: dict[str, PromoCode] = {
+        promo.code: promo for promo in existing_promos_result.scalars().all()
+    }
+    for (
+        code,
+        hotel_name,
+        discount_type,
+        discount_value,
+        valid_from_raw,
+        valid_until_raw,
+        max_uses,
+    ) in PROMO_CODES:
+        if code in promos_by_code:
+            continue
+        hotel = hotels_by_name[hotel_name]
+        promo = PromoCode(
+            hotel_id=hotel.id,
+            code=code,
+            discount_type=discount_type,
+            discount_value=Decimal(discount_value),
+            valid_from=date.fromisoformat(valid_from_raw),
+            valid_until=date.fromisoformat(valid_until_raw),
+            max_uses=max_uses,
+            used_count=0,
+            is_active=True,
+        )
+        session.add(promo)
+        promos_by_code[code] = promo
+    await session.flush()
+
     # Bookings (keyed by code; existing bookings are kept untouched)
     existing_bookings_result = await session.execute(select(Booking))
     bookings_by_code: dict[str, Booking] = {
@@ -703,16 +789,47 @@ async def seed_data(session: AsyncSession, today: date | None = None) -> bool:
         hotel = hotels_by_name[hotel_name]
         room = rooms_by_key[(hotel.id, room_name)]
         user = users_by_email[guest_email]
-        check_in = base_day + timedelta(days=in_offset)
-        check_out = base_day + timedelta(days=out_offset)
+        if code == "SH-SEED-B028":
+            check_in = date(2027, 12, 27)
+            check_out = date(2027, 12, 30)
+        else:
+            check_in = base_day + timedelta(days=in_offset)
+            check_out = base_day + timedelta(days=out_offset)
         nights = (check_out - check_in).days
-        price_per_night = Decimal(room.price_per_night)
-        total_price = (price_per_night * nights * 1).quantize(
-            Decimal("0.01"), rounding=ROUND_HALF_UP
-        )
         created_at = _utc_datetime(
             base_day - timedelta(days=60) + timedelta(days=index), hour=10
         )
+        promo_code: str | None = None
+        promo_code_id: int | None = None
+        if code == "SH-SEED-B028":
+            promo = promos_by_code["NEWYEAR10"]
+            pricing = calculate_pricing(
+                room,
+                check_in,
+                check_out,
+                1,
+                seasonals_by_room.get(room.id, []),
+                promo,
+            )
+            base_subtotal = money(pricing["base_subtotal"])
+            subtotal = money(pricing["subtotal"])
+            discount_amount = money(pricing["discount_amount"])
+            total_price = money(pricing["total_price"])
+            price_per_night = money(subtotal / Decimal(nights))
+            daily_prices = pricing["daily_prices"]
+            promo_code = promo.code
+            promo_code_id = promo.id
+            if not (promo.valid_from <= created_at.date() <= promo.valid_until):
+                created_at = _utc_datetime(date(2027, 12, 20), hour=10)
+        else:
+            price_per_night = Decimal(room.price_per_night).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            total_price = money(price_per_night * nights)
+            base_subtotal = total_price
+            subtotal = total_price
+            discount_amount = Decimal("0.00")
+            daily_prices = build_daily_prices(room, check_in, check_out, [])
         cancelled_at = created_at + timedelta(days=1) if status == "cancelled" else None
         booking = Booking(
             code=code,
@@ -725,7 +842,13 @@ async def seed_data(session: AsyncSession, today: date | None = None) -> bool:
             guests=room.capacity,
             rooms_count=1,
             price_per_night=price_per_night,
+            base_subtotal=base_subtotal,
+            subtotal=subtotal,
+            discount_amount=discount_amount,
             total_price=total_price,
+            promo_code_id=promo_code_id,
+            promo_code=promo_code,
+            daily_prices=daily_prices,
             status=status,
             created_at=created_at,
             updated_at=created_at,
@@ -733,6 +856,15 @@ async def seed_data(session: AsyncSession, today: date | None = None) -> bool:
         )
         session.add(booking)
         bookings_by_code[code] = booking
+    await session.flush()
+
+    # Reconcile promo usage with confirmed seed bookings.
+    for promo in promos_by_code.values():
+        promo.used_count = sum(
+            1
+            for booking in bookings_by_code.values()
+            if booking.status == "confirmed" and booking.promo_code_id == promo.id
+        )
     await session.flush()
 
     # Reviews (keyed by booking_id)
