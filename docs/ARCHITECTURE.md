@@ -1,0 +1,462 @@
+# Архитектура StayHub
+
+> Статус: **контракт-документ (source of truth)** для параллельной разработки backend- и frontend-агентами.
+> Связанные документы: [API_CONTRACT.md](./API_CONTRACT.md), [DATA_MODEL.md](./DATA_MODEL.md), [DESIGN_SYSTEM.md](./DESIGN_SYSTEM.md).
+
+## 1. Назначение и продукт
+
+**StayHub** — веб-сервис поиска и бронирования отелей (аналог Booking.com) для рынка РФ.
+
+- UI и все пользовательские тексты — **на русском языке**.
+- Валюта — **RUB (₽)**, деньги в API передаются как JSON-числа с округлением до 2 знаков.
+- Рейтинг отелей и отзывов — по **10-балльной шкале** (отзыв: целое 1..10; рейтинг отеля: среднее, округлённое до 1 знака, `0.0` при отсутствии отзывов).
+- Звёздность отеля — целое **1..5**.
+- Роли: **`guest`** (гость) и **`owner`** (владелец отелей).
+- Оплата имитируется: бронирование сразу создаётся в статусе `confirmed`, отмена бесплатная.
+- Владелец видит и изменяет **только свои** отели, категории номеров, блокировки и бронирования. Для чужих ресурсов возвращается **404** (не раскрываем существование ресурса), для нарушения роли — **403**.
+
+## 2. Технологический стек
+
+| Слой | Технологии |
+|---|---|
+| Backend | Python 3.12, FastAPI, SQLAlchemy 2.x (async), asyncpg, Alembic, Pydantic v2, PyJWT (HS256), bcrypt-хеширование паролей, pytest, pytest-asyncio, httpx |
+| БД | PostgreSQL 16 |
+| Frontend | React 18/19, TypeScript, Vite, React Router, TanStack Query, lucide-react, recharts, plain CSS с CSS-переменными (без Tailwind), Vitest + Testing Library + jsdom |
+| Инфраструктура | Docker, docker-compose, Nginx (раздача SPA + reverse proxy `/api` → `backend:8000`), Vite dev proxy `/api` → backend |
+| Документация API | Swagger UI `/api/docs`, OpenAPI `/api/openapi.json`, Redoc `/api/redoc` |
+
+## 3. Архитектура монорепозитория
+
+```text
+stayhub/
+├── backend/                     # FastAPI-приложение
+│   ├── app/
+│   │   ├── config.py            # Settings (pydantic-settings, env)
+│   │   ├── db.py                # async engine, session factory, Base
+│   │   ├── models.py            # SQLAlchemy 2 ORM-модели (все таблицы)
+│   │   ├── schemas.py           # Pydantic v2-схемы запросов/ответов
+│   │   ├── deps.py              # get_db, get_current_user, get_current_user_optional, require_owner
+│   │   ├── security.py          # хеширование паролей, JWT encode/decode
+│   │   ├── main.py              # FastAPI app, CORS, health, docs, include_router
+│   │   ├── seed.py              # идемпотентный seed демо-данных
+│   │   ├── routers/             # тонкие HTTP-роутеры (валидация + вызов сервисов)
+│   │   │   ├── auth.py
+│   │   │   ├── users.py
+│   │   │   ├── meta.py
+│   │   │   ├── hotels.py
+│   │   │   ├── favorites.py
+│   │   │   ├── bookings.py
+│   │   │   ├── reviews.py
+│   │   │   ├── owner_hotels.py
+│   │   │   └── owner_dashboard.py
+│   │   └── services/            # бизнес-логика и транзакции
+│   │       ├── auth_service.py
+│   │       ├── hotel_service.py
+│   │       ├── owner_hotel_service.py
+│   │       ├── booking_service.py
+│   │       ├── availability_service.py
+│   │       ├── review_service.py
+│   │       └── stats_service.py
+│   ├── alembic/
+│   │   ├── env.py
+│   │   ├── script.py.mako
+│   │   └── versions/0001_initial.py
+│   ├── alembic.ini
+│   ├── tests/                   # pytest-тесты (по агентам, см. §9)
+│   ├── requirements.txt
+│   ├── requirements-dev.txt
+│   ├── pyproject.toml
+│   ├── Dockerfile
+│   └── entrypoint.sh            # alembic upgrade head + seed + uvicorn
+├── frontend/                    # React + TS + Vite SPA
+│   ├── package.json
+│   ├── package-lock.json
+│   ├── vite.config.ts
+│   ├── tsconfig.json / tsconfig.app.json / tsconfig.node.json
+│   ├── index.html               # inline-скрипт темы (без мигания)
+│   ├── Dockerfile
+│   ├── nginx.conf               # SPA fallback + proxy /api -> backend:8000
+│   └── src/
+│       ├── main.tsx
+│       ├── App.tsx              # маршрутизация и guard'ы
+│       ├── api/client.ts        # fetch-обёртка, baseURL '/api/v1', Bearer, обработка ошибок
+│       ├── types/api.ts         # TS-типы, зеркало docs/API_CONTRACT.md
+│       ├── lib/                 # утилиты: даты, деньги, рейтинг, склонения, query keys
+│       ├── context/             # AuthContext, ThemeContext
+│       ├── styles/              # tokens.css, base.css, components.css, layout.css
+│       ├── components/
+│       │   ├── layout/          # Header, Footer, Layout, MobileNav, ProtectedRoute
+│       │   └── ui/              # Button, Input, Select, Badge, Card, Modal, Skeleton, ...
+│       ├── features/
+│       │   ├── hotels/          # поиск/карточки/отель/избранное (search-агент)
+│       │   ├── auth/            # формы входа/регистрации/профиль (account-агент)
+│       │   ├── bookings/        # бронирования гостя (account-агент)
+│       │   ├── reviews/         # отзывы (account-агент)
+│       │   └── owner/           # кабинет владельца (owner-агент)
+│       ├── pages/               # страницы-маршруты (см. §3.1)
+│       ├── test/                # setup для Vitest (jsdom, matchMedia, fetch mocks)
+│       └── vite-env.d.ts
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── API_CONTRACT.md
+│   ├── DATA_MODEL.md
+│   └── DESIGN_SYSTEM.md
+├── scripts/                     # вспомогательные скрипты (при необходимости)
+├── docker-compose.yml
+├── .dockerignore
+├── .gitignore
+├── .env.example
+└── README.md
+```
+
+### 3.1. Маршруты frontend
+
+| Путь | Компонент | Доступ |
+|---|---|---|
+| `/` | `src/pages/HomePage.tsx` | публичный |
+| `/search` | `src/pages/SearchPage.tsx` | публичный |
+| `/hotels/:id` | `src/pages/HotelPage.tsx` | публичный |
+| `/login` | `src/pages/LoginPage.tsx` | публичный (авторизованного редиректит на `next` или `/`) |
+| `/register` | `src/pages/RegisterPage.tsx` | публичный (аналогично) |
+| `/favorites` | `src/pages/FavoritesPage.tsx` | только авторизованные (`guest` или `owner`) |
+| `/account` | `src/pages/AccountPage.tsx` | только авторизованные |
+| `/account/bookings` | `src/pages/BookingsPage.tsx` | только авторизованные |
+| `/owner` | `src/pages/owner/OwnerDashboardPage.tsx` | только `role=owner` |
+| `/owner/hotels` | `src/pages/owner/OwnerHotelsPage.tsx` | только `role=owner` |
+| `/owner/hotels/:id` | `src/pages/owner/OwnerHotelEditPage.tsx` | только `role=owner` |
+| `/owner/bookings` | `src/pages/owner/OwnerBookingsPage.tsx` | только `role=owner` |
+| `*` | `src/pages/NotFoundPage.tsx` | публичный (404) |
+
+Правила guard'ов:
+
+- Неавторизованный пользователь на защищённом маршруте → редирект на `/login?next=<исходный путь>`.
+- Авторизованный `guest` на `/owner*` → редирект на `/` (с toast «Доступ только для владельцев отелей»), не на `/login`.
+- После логина/регистрации — переход на `next` (только внутренний путь, начинающийся с `/`, не `//`) или `/`.
+- Guard'ы реализуются в `App.tsx` / `components/layout/ProtectedRoute.tsx` (зона frontend-фундамента); feature-агенты не редактируют `App.tsx`.
+
+## 4. Схема компонентов и потоков
+
+```text
+Браузер
+  │  HTTPS/HTTP
+  ▼
+┌──────────────────────────────┐
+│ Nginx (prod) / Vite (dev)    │
+│  • статика SPA (React)       │
+│  • fallback index.html       │
+│  • proxy /api/* -> backend:8000 (БЕЗ переписывания пути) │
+└──────────────┬───────────────┘
+               │ /api/...
+               ▼
+┌──────────────────────────────┐        ┌─────────────────────┐
+│ FastAPI (uvicorn :8000)      │        │ PostgreSQL 16       │
+│  main.py                     │        │  stayhub            │
+│   ├─ GET /api/health         │        │  (asyncpg pool)     │
+│   ├─ /api/docs|openapi|redoc │        └──────────┬──────────┘
+│   └─ /api/v1/*               │                   │
+│       routers → services     │───────────────────┘
+│       (SQLAlchemy 2 async)   │   SQL + SELECT ... FOR UPDATE
+└──────────────────────────────┘
+```
+
+### 4.1. Backend-слои
+
+1. **Routers** (`app/routers/*.py`) — только HTTP: разбор query/path/body, зависимости авторизации (`Depends`), вызов сервиса, `status_code` и `response_model`. Бизнес-логики и прямых SQL-запросов в роутерах нет.
+2. **Services** (`app/services/*.py`) — бизнес-логика, транзакции, блокировки, конкурентные проверки доступности, пересчёт рейтинга.
+3. **Models** (`app/models.py`) — ORM-модели SQLAlchemy 2 (`Mapped[...]`, `mapped_column`), единые для всех.
+4. **Schemas** (`app/schemas.py`) — Pydantic v2-схемы запросов/ответов, единые для всех; имена и поля строго по `API_CONTRACT.md`.
+5. **Deps** (`app/deps.py`):
+   - `get_db` — `AsyncSession` на запрос;
+   - `get_current_user` — обязательный Bearer, 401 при отсутствии/невалидности;
+   - `get_current_user_optional` — отсутствие заголовка `Authorization` → `None`; присутствие невалидного/просроченного токена → 401;
+   - `require_owner` — зависит от `get_current_user`, при `role != "owner"` → 403 `{"detail": "Недостаточно прав"}`.
+6. **Main** (`app/main.py`):
+   - `FastAPI(title="StayHub API", docs_url="/api/docs", openapi_url="/api/openapi.json", redoc_url="/api/redoc")`;
+   - `GET /api/health` → `{"status": "ok"}` (вне `/api/v1`);
+   - все прикладные роутеры подключаются с `prefix="/api/v1"`;
+   - CORS для dev- origin'ов из настроек;
+   - обработчики исключений: `HTTPException` → `{"detail": "..."}`; `RequestValidationError` → 422 стандартного формата FastAPI.
+7. **Seed** (`app/seed.py`) — отдельный модуль, запускается `python -m app.seed` (идемпотентно; подробно в `DATA_MODEL.md`).
+
+### 4.2. Proxy и пути API
+
+- Backend слушает `/api/health`, `/api/docs`, `/api/openapi.json`, `/api/redoc`, `/api/v1/...`.
+- **Vite dev proxy** (`vite.config.ts`): `server.proxy['/api'] = { target: process.env.VITE_API_PROXY_TARGET ?? 'http://localhost:8000', changeOrigin: true }` — путь **не переписывается**.
+- **Nginx** (`frontend/nginx.conf`): `location /api/ { proxy_pass http://backend:8000; ... }` — без завершающего слэша у `proxy_pass`, путь **не переписывается**; `location / { try_files $uri $uri/ /index.html; }`.
+- Frontend всегда использует относительный base URL `/api/v1` (то же origin).
+
+## 5. Основные пользовательские сценарии
+
+### 5.1. Регистрация и вход
+
+1. `POST /api/v1/auth/register` — email нормализуется к нижнему регистру, пароль хешируется (bcrypt), создаётся пользователь с ролью из запроса (`guest` по умолчанию, `owner` разрешён при регистрации). Дубликат email → 409. Ответ 201: JWT + профиль.
+2. `POST /api/v1/auth/login` — проверка email/пароля; неверные данные → 401 `{"detail": "Неверный email или пароль"}`.
+3. JWT (HS256, `sub` = строковый `user_id`, срок 24 ч) хранится на frontend в `localStorage` (`stayhub_token`), передаётся в `Authorization: Bearer <token>`.
+4. `GET /api/v1/auth/me` при загрузке приложения восстанавливает текущего пользователя; при 401 токен очищается.
+
+### 5.2. Поиск отелей (публичный)
+
+1. `GET /api/v1/amenities` и `GET /api/v1/cities` заполняют фильтры.
+2. `GET /api/v1/hotels` с фильтрами `city`, `check_in`/`check_out`, `guests`, `min_price`/`max_price`, `min_rating`, `amenities` (AND), сортировкой и пагинацией.
+3. При заданных датах backend считает доступность по каждой категории на весь диапазон ночей и возвращает все отели, прошедшие остальные фильтры, с флагом `available` (`true`, если есть категория с `capacity >= guests` и свободными номерами на весь диапазон). Для доступного отеля `min_price` — минимальная цена подходящей доступной категории; для недоступного или без дат — базовая минимальная цена среди активных категорий.
+4. Если передан Bearer — в каждом `HotelSummary` вычисляется `is_favorite`; без токена — `false`. Невалидный переданный токен → 401.
+5. `GET /api/v1/hotels/{id}` — карточка отеля с фото, удобствами, категориями номеров, доступностью и ценами за ночи.
+6. `GET /api/v1/hotels/{id}/reviews` — пагинированные отзывы.
+
+### 5.3. Бронирование
+
+1. Авторизованный гость на карточке отеля выбирает категорию, даты и число номеров.
+2. `POST /api/v1/bookings`:
+   - валидация дат: `check_in < check_out`, `check_in >= сегодня (UTC)` → иначе 422;
+   - проверка `guests <= capacity * rooms_count` → иначе 400;
+   - сервис открывает транзакцию, делает `SELECT ... FOR UPDATE` по строке `room_types` (см. §7), считает доступность на каждую ночь диапазона, при нехватке → 409, иначе создаёт `Booking` со статусом `confirmed`, `price_per_night` и `total_price = price_per_night * nights * rooms_count`;
+   - ответ 201 `Booking`.
+3. `GET /api/v1/bookings` — список бронирований пользователя (опционально фильтр `status`), отсортирован по `created_at DESC, id DESC`.
+4. `POST /api/v1/bookings/{id}/cancel` — отмена доступна владельцу брони (гостю) или владельцу отеля, которому принадлежит бронь. Статус `cancelled`, `cancelled_at = now()`. Повторная отмена → 409. Чужая бронь → 404.
+5. После отмены занятость номеров освобождается: доступность считается только по `status='confirmed'`.
+
+### 5.4. Отзыв
+
+1. `POST /api/v1/reviews` доступен только владельцу брони при условиях: `status='confirmed'`, `check_out <= сегодня (UTC)`, отзыв ещё не создан.
+2. Нарушения: бронь не найдена/чужая → 404; не подтверждена или проживание не завершено → 400; отзыв уже есть → 409; рейтинг вне 1..10 / пустой комментарий → 422.
+3. В той же транзакции пересчитываются `hotels.rating = ROUND(AVG(reviews.rating), 1)` (0.0 без отзывов) и `hotels.reviews_count`.
+4. В `Booking.can_review=true` ровно при `status='confirmed' AND check_out <= сегодня AND review_id IS NULL`.
+
+### 5.5. Избранное
+
+- `POST /api/v1/hotels/{id}/favorite` — идемпотентно: 201 при добавлении, 200 если уже в избранном; тело `{"hotel_id": id, "is_favorite": true}`.
+- `DELETE /api/v1/hotels/{id}/favorite` — 204 (идемпотентно), 404 если отель не существует.
+- `GET /api/v1/favorites` — `HotelSummary[]` (по убыванию даты добавления); `GET /api/v1/favorites/ids` — `int[]`.
+
+### 5.6. Кабинет владельца
+
+1. Регистрация/вход с `role=owner`; все `/api/v1/owner/*` требуют Bearer и `role=owner` (иначе 401/403).
+2. Отели: список, создание, просмотр, редактирование (включая замену фото и удобств), удаление. Удаление отеля с любыми бронированиями → 409.
+3. Категории номеров: создание/редактирование/удаление в рамках своего отеля. Удаление категории с активными бронями (`confirmed` и `check_out > сегодня`) → 409; при наличии только исторических/отменённых броней выполняется soft-delete (`deleted_at`), чтобы история броней оставалась консистентной.
+4. Блокировки дат (`room_blocks`): создание уменьшает доступность на `quantity` в диапазоне `[start_date, end_date)` под той же блокировкой `FOR UPDATE`; удаление освобождает доступность.
+5. Бронирования отелей владельца: пагинированный список с фильтрами, отмена через `PATCH /api/v1/owner/bookings/{id} {"status": "cancelled"}`.
+6. Дашборд: `GET /api/v1/owner/stats?period=30|90|365` — выручка, бронирования, загрузка, рейтинг, разрезы по дням/статусам/отелям/топ номеров (формулы в `API_CONTRACT.md`).
+
+## 6. Безопасность
+
+- **Пароли**: хранятся только bcrypt-хеши (`password_hash`), никогда не возвращаются в API. Минимальная длина пароля 8 символов.
+- **JWT**: HS256, секрет `JWT_SECRET` из env (не коммитится; `.env.example` содержит placeholder). Payload: `sub` (строка с `user_id`), `role`, `iat`, `exp` (`now + 24h`). При каждом запросе токен проверяется, пользователь загружается из БД по `sub`; роль берётся из БД.
+- **Авторизация**:
+  - обязательный Bearer на всех приватных эндпоинтах;
+  - `require_owner` на `/api/v1/owner/*`: `guest` → 403;
+  - проверка владения ресурсом в сервисах: чужой отель/номер/блок/бронь → **404** (не раскрываем существование);
+  - отмена брони: только владелец брони или владелец отеля этой брони;
+  - отзыв: только к своей брони.
+- **Валидация входа**: Pydantic v2 (email, длины, enum, диапазоны, даты). SQL-запросы только через SQLAlchemy с параметрами (без конкатенации пользовательских строк).
+- **CORS**: whitelist из `CORS_ORIGINS` (dev: `http://localhost:5173`), методы/заголовки ограничены необходимым.
+- **Секреты**: только env (`DATABASE_URL`, `JWT_SECRET`, `POSTGRES_*`); `.env` в `.gitignore`; в репозитории только `.env.example`.
+- **Nginx**: SPA + proxy; заголовки `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`; статика кешируется, `index.html` — no-cache.
+- **Ошибки**: 400/401/403/404/409/422, сообщения на русском, без stack trace и SQL-деталей. 409 не раскрывает чужие данные (только факт нехватки доступности/конфликта).
+- **Известные ограничения (вне рамок MVP)**: нет refresh-токенов, rate limiting, CAPTCHA, подтверждения email, реальной оплаты, загрузки файлов (фото задаются URL).
+
+## 7. Конкурентные бронирования и доступность
+
+### 7.1. Модель доступности
+
+- `room_types.total_units` — общее число номеров категории.
+- Активные брони: `bookings.status = 'confirmed'`; на каждую ночь `d` диапазона `[check_in, check_out)` вычитают `rooms_count`.
+- Блокировки: `room_blocks` вычитают `quantity` на каждую ночь `[start_date, end_date)`.
+- Пересечение диапазонов: `check_in < end AND check_out > start` (для построчной проверки ночей эквивалентно `check_in <= night < check_out`).
+- Свободно на ночь `d`: `GREATEST(total_units - SUM(rooms_count активных броней, покрывающих d) - SUM(quantity блокировок, покрывающих d), 0)`.
+- `available_units` категории на диапазон `[ci, co)` = **минимум** свободных номеров по всем ночам `d ∈ {ci, ..., co-1}`. Без дат = `total_units`.
+- Бронь на `rooms_count` номеров возможна, только если `available_units >= rooms_count` (подтверждается под блокировкой строки).
+
+Пример SQL расчёта доступности для категории `$3` на диапазоне `[$1, $2)`:
+
+```sql
+WITH nights AS (
+    SELECT generate_series($1::date, $2::date - 1, interval '1 day')::date AS night
+),
+calc AS (
+    SELECT n.night,
+           r.total_units
+             - COALESCE((
+                 SELECT SUM(b.rooms_count)
+                 FROM bookings b
+                 WHERE b.room_type_id = r.id
+                   AND b.status = 'confirmed'
+                   AND b.check_in <= n.night
+                   AND b.check_out > n.night
+               ), 0)
+             - COALESCE((
+                 SELECT SUM(bl.quantity)
+                 FROM room_blocks bl
+                 WHERE bl.room_type_id = r.id
+                   AND bl.start_date <= n.night
+                   AND bl.end_date > n.night
+               ), 0) AS free
+    FROM nights n
+    CROSS JOIN room_types r
+    WHERE r.id = $3
+)
+SELECT COALESCE(MIN(GREATEST(free, 0)), 0) AS available_units
+FROM calc;
+```
+
+### 7.2. Защита от двойного бронирования (`SELECT ... FOR UPDATE`)
+
+Уровень изоляции транзакций — **PostgreSQL READ COMMITTED** (по умолчанию).
+
+**Создание брони** (`booking_service`, внутри одной транзакции):
+
+```text
+BEGIN;
+1. SELECT id, hotel_id, price_per_night, capacity, beds, name,
+          total_units, deleted_at
+     FROM room_types
+    WHERE id = :room_type_id
+      FOR UPDATE;                       -- блокируем строку категории ДО расчёта
+   -- нет строки или deleted_at IS NOT NULL → ROLLBACK, 404
+2. Проверить гостей: guests <= capacity * rooms_count → иначе ROLLBACK, 400.
+3. Рассчитать доступность на [check_in, check_out) (SQL выше).
+   -- если available_units < rooms_count → ROLLBACK, 409
+4. INSERT INTO bookings (status='confirmed', ...) ...
+5. COMMIT;                               -- блокировка снимается
+```
+
+**Создание блокировки** (`owner_hotel_service`, внутри одной транзакции):
+
+```text
+BEGIN;
+1. SELECT rt.* FROM room_types rt
+     JOIN hotels h ON h.id = rt.hotel_id
+    WHERE rt.id = :room_type_id AND h.owner_id = :current_user_id
+      AND rt.deleted_at IS NULL
+      FOR UPDATE OF rt;                 -- блокируем строку категории
+   -- нет строки → ROLLBACK, 404
+2. Проверить quantity <= total_units → иначе ROLLBACK, 400.
+3. Рассчитать доступность на [start_date, end_date) с учётом текущих броней и блокировок.
+   -- если available_units < quantity → ROLLBACK, 409
+4. INSERT INTO room_blocks (...);
+5. COMMIT;
+```
+
+Почему это гарантирует отсутствие овербукинга:
+
+- Все транзакции, меняющие занятость одной категории (создание брони, создание блокировки), сначала захватывают **исключительную блокировку строки** `room_types` через `SELECT ... FOR UPDATE`.
+- Вторая одновременная транзакция блокируется на этом `SELECT` до завершения первой. После снятия блокировки она выполняет запрос доступности, который при READ COMMITTED видит уже закоммиченные изменения первой транзакции, и получает 409, если мест не хватает.
+- Таким образом, две одновременные заявки на последний номер не могут обе пройти проверку: они сериализуются на строке категории.
+- Блокировка берётся **до** запроса доступности; без неё обе транзакции увидели бы одинаковое свободное количество и обе вставили бы бронь.
+- Транзакция захватывает только одну строку `room_types` — взаимоблокировки между бронированием и блокировкой исключены.
+- **Отмена брони** выполняется в транзакции с `SELECT ... FROM bookings WHERE id = :id FOR UPDATE`, затем `UPDATE status='cancelled', cancelled_at=now()`. Освобождение инвентаря безопасно: если конкурентная бронь считает доступность до коммита отмены, она может консервативно получить 409, но овербукинга не будет.
+- **Удаление категории номера**: транзакция блокирует строку `room_types ... FOR UPDATE`, затем проверяет активные брони (`status='confirmed' AND check_out > сегодня`). Это сериализует удаление с созданием новых броней. Если активных броней нет, но есть любые исторические брони — выставляется `deleted_at = now()` (soft-delete), иначе строка удаляется физически.
+- **Удаление отеля**: транзакция блокирует все строки `room_types` этого отеля (`ORDER BY id FOR UPDATE`), затем проверяет наличие любых броней; если есть → 409. Сериализация с созданием брони не даёт вставить бронь в удаляемый отель.
+- **Отзыв**: транзакция блокирует бронь (`FOR UPDATE`), проверяет условия, вставляет отзыв (плюс `UNIQUE(booking_id)` в БД), затем блокирует строку отеля `FOR UPDATE` и пересчитывает `rating`/`reviews_count` по всем отзывам. Двойной отзыв невозможен даже при гонке: один запрос получит 409.
+- **Избранное**: `INSERT ... ON CONFLICT (user_id, hotel_id) DO NOTHING` — идемпотентность при гонке; 201 если вставлено, 200 если уже было.
+
+## 8. Структура БД и миграции (кратко)
+
+Полная схема — в [DATA_MODEL.md](./DATA_MODEL.md). Основные таблицы:
+
+- `users` — пользователи (роль `guest|owner`);
+- `amenities` — справочник удобств (14 кодов);
+- `hotels`, `hotel_photos`, `hotel_amenities`;
+- `room_types`, `room_type_amenities`;
+- `bookings` — бронирования (`confirmed|cancelled`);
+- `reviews` — отзывы (`UNIQUE(booking_id)`, рейтинг 1..10);
+- `favorites` — избранное (`PK(user_id, hotel_id)`);
+- `room_blocks` — блокировки номеров владельцем.
+
+Миграции — Alembic, начальная ревизия `0001_initial` создаёт enum-типы `user_role`, `booking_status`, таблицы, индексы и ограничения. `backend/entrypoint.sh` при старте контейнера выполняет `alembic upgrade head`, затем `python -m app.seed`, затем запускает `uvicorn app.main:app --host 0.0.0.0 --port 8000`.
+
+## 9. Матрица владения файлами
+
+Матрица обязательна для параллельной работы агентов. **Агент имеет право создавать/редактировать только файлы из своей зоны.** Всё остальное — read-only.
+
+### 9.1. Зоны backend
+
+| Агент | Файлы (владелец) | Примечания |
+|---|---|---|
+| **backend-foundation** | `backend/app/__init__.py`, `backend/app/config.py`, `backend/app/db.py`, `backend/app/models.py`, `backend/app/schemas.py`, `backend/app/deps.py`, `backend/app/security.py`, `backend/app/main.py`, `backend/app/routers/__init__.py`, `backend/app/routers/*.py` (**только начальные СТАБЫ всех роутеров**), `backend/app/services/__init__.py`, `backend/alembic/**`, `backend/alembic.ini`, `backend/app/seed.py`, `backend/requirements.txt`, `backend/requirements-dev.txt`, `backend/requirements*.txt`, `backend/pyproject.toml`, `backend/tests/__init__.py`, `backend/tests/conftest.py`, `backend/tests/test_foundation.py` | После создания стабов право на конкретные файлы роутеров переходит feature-агентам (см. ниже). `models.py`, `schemas.py`, `main.py`, `deps.py`, `security.py`, `db.py`, `config.py`, `conftest.py` — **никогда** не редактируются feature-агентами. |
+| **auth-agent** | `backend/app/routers/auth.py`, `backend/app/routers/users.py`, `backend/app/routers/favorites.py`, `backend/app/services/auth_service.py`, `backend/tests/test_auth_profile_favorites.py` | Заменяет стабы `auth`, `users`, `favorites` на реализацию. `favorites.py` обслуживает `POST/DELETE /hotels/{hotel_id}/favorite`, `GET /favorites`, `GET /favorites/ids` (роутер без общего префикса). |
+| **hotels-agent** | `backend/app/routers/hotels.py`, `backend/app/routers/meta.py`, `backend/app/routers/owner_hotels.py`, `backend/app/services/hotel_service.py`, `backend/app/services/owner_hotel_service.py`, `backend/tests/test_hotels_owner.py` | Заменяет стабы `hotels`, `meta`, `owner_hotels` на реализацию. |
+| **bookings-agent** | `backend/app/routers/bookings.py`, `backend/app/routers/reviews.py`, `backend/app/services/booking_service.py`, `backend/app/services/availability_service.py`, `backend/app/services/review_service.py`, `backend/tests/test_bookings_concurrency_reviews.py` | Заменяет стабы `bookings`, `reviews` на реализацию. |
+| **owner-stats-agent** | `backend/app/routers/owner_dashboard.py`, `backend/app/services/stats_service.py`, `backend/tests/test_owner_dashboard.py` | Заменяет стаб `owner_dashboard` на реализацию. |
+
+Правила для backend-агентов:
+
+- Роутеры подключаются в `main.py` с префиксом `/api/v1`; каждый роутер объявляет пути **без** префикса `/api/v1` (например, `router = APIRouter(prefix="/auth", tags=["auth"])`, путь `/register`).
+- Feature-агенты **не редактируют** `models.py`, `schemas.py`, `main.py`, `deps.py`, `security.py`, `db.py`, `config.py`, `conftest.py`, `routers/__init__.py`, `services/__init__.py`.
+- Если агенту не хватает поля/схемы/зависимости — он использует существующие контракты из `docs/API_CONTRACT.md` и `docs/DATA_MODEL.md`; при реальной нехватке фиксирует это в `result.contractsSummary` (и в идеале заранее согласует через главного агента). Контракт спроектирован полным, чтобы этого не требовалось.
+- Сервисы разных агентов могут импортировать друг друга только через публичные функции/классы. `backend/app/services/availability_service.py` принадлежит **bookings-agent** и используется `booking_service`; **hotels-agent** для создания блокировок реализует расчёт доступности в `owner_hotel_service.py` по той же формуле из §7.1 (дублирование формулы допустимо; источник истины — этот документ). Такой контракт позволяет обоим агентам работать параллельно без ожидания чужого сервиса.
+- Файл `backend/app/services/availability_service.py` создаётся bookings-agent; до его появления остальные агенты не импортируют его.
+- Тесты каждого агента используют общие фикстуры из `tests/conftest.py` (engine/session/app/client, фабрики пользователей и очистка БД). Изменение `conftest.py` — только backend-foundation.
+
+### 9.2. Зоны frontend
+
+| Агент | Файлы (владелец) | Примечания |
+|---|---|---|
+| **frontend-foundation** | `frontend/package.json`, `frontend/package-lock.json`, `frontend/vite.config.ts`, `frontend/tsconfig.json`, `frontend/tsconfig.app.json`, `frontend/tsconfig.node.json`, `frontend/index.html`, `frontend/src/main.tsx`, `frontend/src/App.tsx`, `frontend/src/vite-env.d.ts`, `frontend/src/styles/**`, `frontend/src/types/api.ts`, `frontend/src/lib/**`, `frontend/src/context/**`, `frontend/src/components/layout/**`, `frontend/src/components/ui/**`, `frontend/src/test/**`, `frontend/src/api/client.ts`, `frontend/src/pages/*.tsx` (**только заглушки-страницы верхнего уровня**), `frontend/src/pages/owner/*.tsx` (**только заглушки владельца**) | После создания заглушек право на конкретные страницы переходит feature-агентам. `NotFoundPage.tsx` остаётся у frontend-foundation. |
+| **search-agent** | `frontend/src/features/hotels/**`, `frontend/src/pages/HomePage.tsx`, `frontend/src/pages/SearchPage.tsx`, `frontend/src/pages/HotelPage.tsx`, `frontend/src/pages/FavoritesPage.tsx`, тесты этих страниц (`frontend/src/pages/{HomePage,SearchPage,HotelPage,FavoritesPage}.test.tsx`) | Заменяет заглушки страниц на реализацию; тесты фич — в `src/features/hotels/**`. |
+| **account-agent** | `frontend/src/features/auth/**`, `frontend/src/features/bookings/**`, `frontend/src/features/reviews/**`, `frontend/src/pages/LoginPage.tsx`, `frontend/src/pages/RegisterPage.tsx`, `frontend/src/pages/AccountPage.tsx`, `frontend/src/pages/BookingsPage.tsx`, тесты этих страниц (`frontend/src/pages/{LoginPage,RegisterPage,AccountPage,BookingsPage}.test.tsx`) | Формы, профиль, «Мои бронирования», модалка/форма отзыва. |
+| **owner-agent** | `frontend/src/features/owner/**`, `frontend/src/pages/owner/**` (включая `OwnerDashboardPage.tsx`, `OwnerHotelsPage.tsx`, `OwnerHotelEditPage.tsx`, `OwnerBookingsPage.tsx` и их тесты) | Дашборд с recharts, CRUD отелей/номеров/блокировок, бронирования владельца. |
+
+Правила для frontend-агентов:
+
+- Feature-агенты **не редактируют** `package.json`, `vite.config.ts`, `tsconfig*`, `index.html`, `src/main.tsx`, `src/App.tsx`, `src/types/api.ts`, `src/api/client.ts`, `src/lib/**`, `src/context/**`, `src/components/layout/**`, `src/components/ui/**`, `src/test/**`, `src/styles/**`.
+- Страницы-заглушки уже подключены в `App.tsx`; feature-агент реализует компонент с тем же именем и default-экспортом в том же файле, не меняя маршрутизацию.
+- Если не хватает UI-компонента — агент создаёт его внутри своей `features/**` зоне (например, `features/hotels/components/HotelCard.tsx`); общие компоненты `components/ui/**` меняет только frontend-foundation (запрос через главного агента / `contractsSummary`).
+- Типы API — только из `src/types/api.ts`; сетевые вызовы — через `src/api/client.ts` (или хук/функции в `src/lib/`), не создавая свой `fetch` с другим base URL. Допустимо использовать `apiClient.get/post/patch/delete` из `src/api/client.ts`.
+- Стили — plain CSS с CSS-переменными из `src/styles/tokens.css`; без Tailwind и сторонних CSS-фреймворков. Новые CSS-файлы фич импортируются внутри файлов фич.
+
+### 9.3. Зона интеграции
+
+| Агент | Файлы (владелец) |
+|---|---|
+| **integration-agent** (и архитектурная задача №1) | `docker-compose.yml`, `backend/Dockerfile`, `backend/entrypoint.sh`, `frontend/Dockerfile`, `frontend/nginx.conf`, `.dockerignore`, `.gitignore`, `.env.example`, `README.md`, `docs/**`, `scripts/**` |
+
+### 9.4. Сводные правила владения
+
+1. **Один файл — один владелец.** Если файл не указан ни в одной зоне — его изменение запрещено; вопрос адресуется главному агенту.
+2. **Immutable-файлы backend**: `models.py`, `schemas.py`, `main.py`, `deps.py`, `security.py`, `db.py`, `config.py`, `tests/conftest.py`, `routers/__init__.py`, `services/__init__.py` — принадлежат только backend-foundation. Feature-агенты читают их и используют.
+3. **Immutable-файлы frontend**: `package.json`, `vite.config.ts`, `tsconfig*`, `index.html`, `src/main.tsx`, `src/App.tsx`, `src/types/api.ts`, `src/api/client.ts`, `src/lib/**`, `src/context/**`, `src/components/**`, `src/styles/**`, `src/test/**` — принадлежат только frontend-foundation.
+4. **Стабы роутеров**: backend-foundation создаёт все `backend/app/routers/*.py` как заглушки (роутер + пути + коды ответов/`response_model` + `raise HTTPException(501)`), чтобы `main.py` и OpenAPI собирались сразу. Затем право на конкретный файл переходит агенту из таблицы 9.1; другие агенты этот файл не трогают.
+5. **Стабы страниц**: frontend-foundation создаёт все страницы как минимальные заглушки, чтобы приложение собиралось и маршруты работали. Затем право переходит агентам из таблицы 9.2.
+6. **Интеграция** (`docker-compose.yml`, Dockerfile'ы, nginx, `.env.example`, `README.md`) не редактируется feature-агентами. Если для запуска нужна новая переменная окружения — она уже перечислена в §10 или согласуется через главного агента.
+7. **Контракты** (`docs/API_CONTRACT.md`, `docs/DATA_MODEL.md`) — источник истины. Изменения в них вносятся только через главного агента/пересмотр задачи; агенты адаптируют код под контракт.
+8. **Коммиты и ветки**: каждый агент работает в своей ветке, коммитит только свои файлы, не делает force-push и не создаёт MR.
+
+## 10. Конфигурация окружения
+
+| Переменная | Назначение | Пример/значение по умолчанию |
+|---|---|---|
+| `DATABASE_URL` | async DSN SQLAlchemy | `postgresql+asyncpg://stayhub:stayhub@db:5432/stayhub` |
+| `JWT_SECRET` | секрет подписи JWT (HS256) | обязателен, генерируется для каждого окружения |
+| `JWT_ALGORITHM` | алгоритм JWT | `HS256` |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | срок жизни токена | `1440` (24 часа) |
+| `CORS_ORIGINS` | разрешённые origin'ы через запятую | `http://localhost:5173` |
+| `APP_ENV` | окружение | `development` / `test` / `production` |
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | параметры контейнера PostgreSQL | `stayhub` / `stayhub` / `stayhub` |
+| `VITE_API_PROXY_TARGET` | цель Vite dev proxy (frontend) | `http://localhost:8000` |
+
+Секреты в репозиторий не коммитятся; `.env` создаётся из `.env.example`.
+
+## 11. Тестирование и качество
+
+### Backend
+
+- `pytest`, `pytest-asyncio` (asyncio_mode=auto), `httpx.AsyncClient(transport=ASGITransport(app=app))`.
+- Тестовая БД PostgreSQL (`TEST_DATABASE_URL` / `DATABASE_URL` с суффиксом `_test`), схема создаётся через Alembic или `Base.metadata.create_all` в `conftest.py`, очистка таблиц между тестами.
+- `tests/conftest.py` (backend-foundation) предоставляет: `app`, `client`, `db_session`, фабрики пользователей/отелей/номеров, заголовки авторизации.
+- Обязательные проверки:
+  - foundation: health, docs, OpenAPI содержит все пути, 404/401 формат;
+  - auth: регистрация (в т.ч. дубль 409, role=owner), вход, me, PATCH профиля, избранное 201/200/204/ids;
+  - hotels: фильтры, AND по удобствам, сортировки, пагинация, доступность по датам/гостям, ownership в owner-роутерах, 409 при удалении;
+  - bookings: создание/цены/даты, отмена (гость и владелец), 404 для чужих, отзывы (условия, дубль 409, пересчёт рейтинга), **конкурентный тест**: два параллельных `POST /bookings` на последний номер через `asyncio.gather` на двух независимых сессиях → ровно один 201, второй 409; аналогично блокировка + бронь;
+  - owner dashboard: формулы статистики, period, доступ только владельцу, изоляция чужих данных.
+- Линтер/форматтер: `ruff` (настройки в `pyproject.toml`), типизация — по возможности.
+
+### Frontend
+
+- Vitest + Testing Library + jsdom; `src/test/setup.ts` (матчи jest-dom, polyfill `matchMedia`, `ResizeObserver` для recharts).
+- Тесты: рендер страниц, формы (валидация, ошибки API), маршрутные guard'ы, переключение темы, карточки/фильтры/пагинация, бронирование и отзыв, owner-формы и графики (моки API через `vi.mock` или MSW-подобные моки `src/api/client.ts`).
+- `npm run build` (tsc + vite build) и `npm run test` должны проходить.
+
+## 12. Границы MVP
+
+В рамках MVP реализуются все эндпоинты из `API_CONTRACT.md`, seed-данные, SPA-маршруты из §3.1, Docker-запуск. Вне рамок: реальные платежи, email/SMS-уведомления, загрузка изображений, смена/восстановление пароля, удаление аккаунта, мультиязычность, отзывы владельца на отзывы, промокоды, налоги/комиссии.
