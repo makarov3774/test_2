@@ -10,6 +10,7 @@ export type UserRole = Role;
 export type BookingStatus = 'confirmed' | 'cancelled';
 export type HotelSort = 'popular' | 'price_asc' | 'price_desc' | 'rating_desc';
 export type StatsPeriod = 30 | 90 | 365;
+export type DiscountType = 'percent' | 'fixed';
 
 /* ===== Общие контейнеры ===== */
 
@@ -110,6 +111,10 @@ export interface RoomType {
   amenities: string[];
   available_units: number;
   total_price: number | null;
+  /** Backend всегда возвращает; опционально для совместимости со старыми фикстурами. */
+  base_total_price?: number | null;
+  average_price_per_night?: number | null;
+  has_seasonal_prices?: boolean;
 }
 
 /** Синоним RoomType (имя из API_CONTRACT.md). */
@@ -193,6 +198,12 @@ export interface Booking {
   rooms_count: number;
   price_per_night: number;
   total_price: number;
+  /** Backend всегда возвращает; опционально для совместимости со старыми фикстурами. */
+  base_subtotal?: number;
+  subtotal?: number;
+  discount_amount?: number;
+  promo_code?: string | null;
+  daily_prices?: DailyPrice[];
   created_at: string;
   cancelled_at: string | null;
   review_id: number | null;
@@ -286,6 +297,90 @@ export interface OwnerStats {
   bookings_by_status: BookingsByStatus[];
   occupancy_by_hotel: OccupancyByHotel[];
   top_rooms: TopRoom[];
+  /** Backend всегда возвращает; опционально для совместимости со старыми фикстурами. */
+  gross_revenue?: number;
+  discounts_total?: number;
+  bookings_with_promo_count?: number;
+}
+
+/* ===== Сезонные цены, промокоды и расчёт стоимости ===== */
+
+export interface SeasonalPrice {
+  id: number;
+  room_type_id: number;
+  start_date: string;
+  end_date: string;
+  price_per_night: number;
+  label: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SeasonalPriceCreateRequest {
+  start_date: string;
+  end_date: string;
+  price_per_night: number;
+  label?: string | null;
+}
+
+export type SeasonalPriceUpdateRequest = Partial<SeasonalPriceCreateRequest>;
+
+export interface PromoCode {
+  id: number;
+  hotel_id: number;
+  code: string;
+  discount_type: DiscountType;
+  discount_value: number;
+  valid_from: string;
+  valid_until: string;
+  max_uses: number | null;
+  used_count: number;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PromoCodeCreateRequest {
+  code: string;
+  discount_type: DiscountType;
+  discount_value: number;
+  valid_from: string;
+  valid_until: string;
+  max_uses?: number | null;
+  is_active?: boolean;
+}
+
+export type PromoCodeUpdateRequest = Partial<PromoCodeCreateRequest>;
+
+export interface DailyPrice {
+  date: string;
+  base_price: number;
+  price_per_night: number;
+  seasonal_price_id: number | null;
+  seasonal_label: string | null;
+}
+
+export interface PromoApplication {
+  code: string;
+  discount_type: DiscountType;
+  discount_value: number;
+  discount_amount: number;
+}
+
+export interface PriceQuote {
+  room_type_id: number;
+  check_in: string;
+  check_out: string;
+  nights: number;
+  rooms_count: number;
+  base_price_per_night: number;
+  daily_prices: DailyPrice[];
+  base_subtotal: number;
+  subtotal: number;
+  seasonal_adjustment: number;
+  promo: PromoApplication | null;
+  discount_amount: number;
+  total_price: number;
 }
 
 /* ===== Request-типы ===== */
@@ -341,6 +436,7 @@ export interface BookingCreateRequest {
   check_out: string;
   guests: number;
   rooms_count?: number;
+  promo_code?: string | null;
 }
 
 export interface ReviewCreateRequest {
