@@ -23,6 +23,7 @@ from app.models import (
     Booking,
     Hotel,
     HotelPhoto,
+    PromoCode,
     Review,
     RoomBlock,
     RoomType,
@@ -584,6 +585,82 @@ async def test_reviews_and_can_review_flag(
     assert total_reviews == 2
 
 
+async def test_promo_max_uses_one_sequential_rejects_second_booking(
+    client,
+    db_session,
+    make_user,
+    make_hotel,
+    make_room_type,
+    auth_headers,
+) -> None:
+    guest = await make_user(role="guest")
+    hotel = await make_hotel()
+    room_a = await make_room_type(hotel, name="A", total_units=2, price_per_night=1000)
+    room_b = await make_room_type(hotel, name="B", total_units=2, price_per_night=2000)
+    today = datetime.now(UTC).date()
+    promo = PromoCode(
+        hotel_id=hotel.id,
+        code="ONCEONLY",
+        discount_type="percent",
+        discount_value=Decimal("10.00"),
+        valid_from=today - timedelta(days=1),
+        valid_until=today + timedelta(days=30),
+        max_uses=1,
+        used_count=0,
+        is_active=True,
+    )
+    db_session.add(promo)
+    await db_session.commit()
+    await db_session.refresh(promo)
+    promo_id = promo.id
+    headers = auth_headers(guest)
+    check_in = _day(10)
+    check_out = _day(12)
+
+    first = await client.post(
+        "/api/v1/bookings",
+        headers=headers,
+        json={
+            "room_type_id": room_a.id,
+            "check_in": check_in.isoformat(),
+            "check_out": check_out.isoformat(),
+            "guests": 1,
+            "rooms_count": 1,
+            "promo_code": "ONCEONLY",
+        },
+    )
+    assert first.status_code == 201, first.text
+    assert first.json()["promo_code"] == "ONCEONLY"
+    assert first.json()["discount_amount"] == 200.0
+    assert first.json()["total_price"] == 1800.0
+
+    second = await client.post(
+        "/api/v1/bookings",
+        headers=headers,
+        json={
+            "room_type_id": room_b.id,
+            "check_in": check_in.isoformat(),
+            "check_out": check_out.isoformat(),
+            "guests": 1,
+            "rooms_count": 1,
+            "promo_code": "ONCEONLY",
+        },
+    )
+    assert second.status_code == 409, second.text
+    assert second.json() == {"detail": "Лимит использований промокода исчерпан"}
+
+    db_session.expire_all()
+    refreshed = await db_session.get(PromoCode, promo_id)
+    assert refreshed is not None
+    assert refreshed.used_count == 1
+    confirmed_count = await db_session.scalar(
+        select(func.count()).select_from(Booking).where(Booking.status == "confirmed")
+    )
+    total_count = await db_session.scalar(select(func.count()).select_from(Booking))
+    assert confirmed_count == 1
+    assert total_count == 1
+
+
 POSTGRES_URL = os.getenv("TEST_DATABASE_URL")
 
 
@@ -705,6 +782,169 @@ async def test_concurrent_booking_on_postgres() -> None:
             total_count = await check_session.scalar(
                 select(func.count()).select_from(Booking)
             )
+            assert confirmed_count == 1
+            assert total_count == 1
+    finally:
+        async with pg_engine.begin() as connection:
+            await connection.run_sync(Base.metadata.drop_all)
+        await pg_engine.dispose()
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(
+    not POSTGRES_URL,
+    reason="TEST_DATABASE_URL не задан; конкурентный тест требует PostgreSQL",
+)
+async def test_concurrent_promo_max_uses_one_on_postgres() -> None:
+    """Two parallel bookings on different categories race for one promo use."""
+    assert POSTGRES_URL is not None
+    pg_engine = create_async_engine(POSTGRES_URL, future=True)
+    session_factory = async_sessionmaker(
+        bind=pg_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+
+    try:
+        async with pg_engine.begin() as connection:
+            await connection.run_sync(Base.metadata.drop_all)
+            await connection.run_sync(Base.metadata.create_all)
+
+        async with session_factory() as setup:
+            guest = User(
+                email="promo-race@example.com",
+                password_hash=hash_password("Password123!"),
+                full_name="Гость Промо Гонки",
+                role="guest",
+            )
+            owner = User(
+                email="promo-race-owner@example.com",
+                password_hash=hash_password("Password123!"),
+                full_name="Владелец Промо Гонки",
+                role="owner",
+            )
+            setup.add_all([guest, owner])
+            await setup.flush()
+
+            hotel = Hotel(
+                owner_id=owner.id,
+                name="Отель Промо Гонки",
+                city="Москва",
+                address="ул. Промо, 1",
+                stars=4,
+            )
+            setup.add(hotel)
+            await setup.flush()
+
+            room_a = RoomType(
+                hotel_id=hotel.id,
+                name="Категория A",
+                capacity=2,
+                beds="1 двуспальная кровать",
+                size_m2=Decimal("20.0"),
+                price_per_night=Decimal("5000.00"),
+                total_units=5,
+            )
+            room_b = RoomType(
+                hotel_id=hotel.id,
+                name="Категория B",
+                capacity=2,
+                beds="1 двуспальная кровать",
+                size_m2=Decimal("20.0"),
+                price_per_night=Decimal("7000.00"),
+                total_units=5,
+            )
+            setup.add_all([room_a, room_b])
+            await setup.flush()
+
+            today = datetime.now(UTC).date()
+            promo = PromoCode(
+                hotel_id=hotel.id,
+                code="PGONCE",
+                discount_type="percent",
+                discount_value=Decimal("10.00"),
+                valid_from=today - timedelta(days=1),
+                valid_until=today + timedelta(days=30),
+                max_uses=1,
+                used_count=0,
+                is_active=True,
+            )
+            setup.add(promo)
+            await setup.commit()
+            guest_id = guest.id
+            room_a_id = room_a.id
+            room_b_id = room_b.id
+            promo_id = promo.id
+
+        application = create_app()
+
+        async def _override_get_db():
+            async with session_factory() as session:
+                try:
+                    yield session
+                except Exception:
+                    await session.rollback()
+                    raise
+
+        application.dependency_overrides[get_db] = _override_get_db
+        headers = {"Authorization": f"Bearer {create_access_token(guest_id, role='guest')}"}
+        check_in = _day(30)
+        check_out = _day(32)
+        payloads = [
+            {
+                "room_type_id": room_a_id,
+                "check_in": check_in.isoformat(),
+                "check_out": check_out.isoformat(),
+                "guests": 2,
+                "rooms_count": 1,
+                "promo_code": "PGONCE",
+            },
+            {
+                "room_type_id": room_b_id,
+                "check_in": check_in.isoformat(),
+                "check_out": check_out.isoformat(),
+                "guests": 2,
+                "rooms_count": 1,
+                "promo_code": "PGONCE",
+            },
+        ]
+
+        barrier = asyncio.Barrier(2)
+
+        async def attempt(payload: dict) -> tuple[int, dict]:
+            transport = ASGITransport(app=application)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                await barrier.wait()
+                response = await client.post(
+                    "/api/v1/bookings", headers=headers, json=payload
+                )
+                return response.status_code, response.json()
+
+        results = await asyncio.gather(*(attempt(payload) for payload in payloads))
+        statuses = sorted(code for code, _ in results)
+        assert statuses == [201, 409], results
+
+        for code, body in results:
+            if code == 409:
+                assert body == {"detail": "Лимит использований промокода исчерпан"}
+            else:
+                assert body["status"] == "confirmed"
+                assert body["promo_code"] == "PGONCE"
+                assert body["discount_amount"] > 0
+
+        async with session_factory() as check_session:
+            confirmed_count = await check_session.scalar(
+                select(func.count())
+                .select_from(Booking)
+                .where(Booking.status == "confirmed")
+            )
+            total_count = await check_session.scalar(
+                select(func.count()).select_from(Booking)
+            )
+            promo = await check_session.get(PromoCode, promo_id)
+            assert promo is not None
+            assert promo.used_count == 1
             assert confirmed_count == 1
             assert total_count == 1
     finally:
