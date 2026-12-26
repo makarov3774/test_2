@@ -8,10 +8,21 @@ Statistics follow ``docs/API_CONTRACT.md`` (section 5, ``GET /owner/stats``):
   ``to_date = today``, ``from_date = today - (period_days - 1)``.
 * "Created in the period" means ``bookings.created_at::date`` (UTC) falls in
   ``[from_date, to_date]``.
-* ``total_revenue`` — sum of ``total_price`` for ``confirmed`` bookings created
-  in the period.
-* ``revenue_this_month`` — sum of ``total_price`` for ``confirmed`` bookings
-  created from the 1st day of the current calendar month through today.
+* ``total_revenue`` — sum of final ``total_price`` for ``confirmed`` bookings
+  created in the period.
+* ``gross_revenue`` — sum of ``subtotal`` (seasonal prices before promo
+  discount) for ``confirmed`` bookings created in the period.
+* ``discounts_total`` — sum of ``discount_amount`` for ``confirmed`` bookings
+  created in the period (``0.0`` when no discounts were applied).
+* ``bookings_with_promo_count`` — count of ``confirmed`` bookings created in
+  the period with a non-null ``promo_code``.
+* ``revenue_this_month`` — sum of final ``total_price`` for ``confirmed``
+  bookings created from the 1st day of the current calendar month through
+  today.
+* All revenue metrics (``total_revenue``, ``gross_revenue``,
+  ``revenue_this_month``, ``revenue_by_day``, ``occupancy_by_hotel.revenue``,
+  ``top_rooms.revenue``) are limited to ``confirmed`` bookings; cancelled
+  bookings never contribute to revenue or discount totals.
 * ``bookings_count`` — all bookings (any status) created in the period;
   ``cancelled_bookings_count`` — cancelled ones among them;
   ``active_bookings_count`` — all ``confirmed`` bookings of the owner's hotels
@@ -26,11 +37,13 @@ Statistics follow ``docs/API_CONTRACT.md`` (section 5, ``GET /owner/stats``):
   and clamped to ``0..100`` (``0.0`` when denominator is 0). Only active
   (``deleted_at IS NULL``) room categories are counted in the denominator and
   bookings of soft-deleted categories are excluded from occupancy and top rooms.
-* ``occupancy_by_hotel`` — same formula per owner hotel, plus revenue (confirmed
-  bookings created in the period) and ``bookings_count`` (all bookings created
-  in the period), sorted by ``hotel_id ASC`` per contract.
+* ``occupancy_by_hotel`` — same formula per owner hotel, plus revenue (sum of
+  final ``total_price`` for confirmed bookings created in the period) and
+  ``bookings_count`` (all bookings created in the period), sorted by
+  ``hotel_id ASC`` per contract.
 * ``top_rooms`` — up to 5 active room categories grouped from confirmed bookings
-  created in the period, sorted by ``revenue DESC, bookings_count DESC, room_id ASC``.
+  created in the period with revenue = sum of final ``total_price``, sorted by
+  ``revenue DESC, bookings_count DESC, room_id ASC``.
 * ``average_rating`` — average of review ratings across all owner hotels, rounded
   to 1 decimal (``0.0`` when there are no reviews; falls back to the average of
   stored hotel ratings when ratings exist without review rows).
@@ -53,10 +66,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from ..models import Booking, Hotel, Review, RoomType, User
+from ..models import Booking, Hotel, PromoCode, Review, RoomType, User
 from ..schemas import (
-    BookingHotelInfo,
-    BookingRoomTypeInfo,
     BookingsByStatus,
     OccupancyByHotel,
     OwnerBookingOut,
@@ -66,6 +77,7 @@ from ..schemas import (
     RevenueByDay,
     TopRoom,
 )
+from .booking_service import build_booking_out
 
 
 def _money(value: Any) -> float:
@@ -92,14 +104,6 @@ def _utc_date(value: datetime) -> date:
     return value.astimezone(UTC).date()
 
 
-def _primary_photo(hotel: Hotel) -> str | None:
-    photos = list(hotel.photos or [])
-    if not photos:
-        return None
-    primary = min(photos, key=lambda photo: (photo.position, photo.id))
-    return primary.url
-
-
 def _booking_options():
     """Eager-load everything needed to serialize an OwnerBookingOut."""
     return (
@@ -111,45 +115,18 @@ def _booking_options():
 
 
 def _serialize_owner_booking(booking: Booking) -> OwnerBookingOut:
-    hotel = booking.hotel
-    room_type = booking.room_type
+    base = build_booking_out(booking)
     guest: User = booking.user
     return OwnerBookingOut(
-        id=booking.id,
-        code=booking.code,
-        status=booking.status,
+        **base.model_dump(),
         hotel_id=booking.hotel_id,
         room_type_id=booking.room_type_id,
-        hotel=BookingHotelInfo(
-            id=hotel.id,
-            name=hotel.name,
-            city=hotel.city,
-            address=hotel.address,
-            primary_photo=_primary_photo(hotel),
-        ),
-        room_type=BookingRoomTypeInfo(
-            id=room_type.id,
-            name=room_type.name,
-            capacity=room_type.capacity,
-            beds=room_type.beds,
-        ),
         guest=OwnerGuestInfo(
             id=guest.id,
             full_name=guest.full_name,
             email=guest.email,
             phone=guest.phone,
         ),
-        check_in=booking.check_in,
-        check_out=booking.check_out,
-        nights=booking.nights,
-        guests=booking.guests,
-        rooms_count=booking.rooms_count,
-        price_per_night=_money(booking.price_per_night),
-        total_price=_money(booking.total_price),
-        created_at=booking.created_at,
-        cancelled_at=booking.cancelled_at,
-        review_id=booking.review_id,
-        can_review=booking.can_review,
     )
 
 
@@ -218,7 +195,12 @@ async def cancel_owner_booking(
     booking_id: int,
 ) -> OwnerBookingOut:
     """Cancel a booking of the owner's hotel (idempotent on already cancelled)."""
-    stmt = select(Booking).where(Booking.id == booking_id).options(*_booking_options())
+    stmt = (
+        select(Booking)
+        .where(Booking.id == booking_id)
+        .options(*_booking_options())
+        .with_for_update()
+    )
     booking = (await session.execute(stmt)).scalars().unique().one_or_none()
     if booking is None or booking.hotel is None or booking.hotel.owner_id != owner_id:
         raise HTTPException(
@@ -226,6 +208,15 @@ async def cancel_owner_booking(
         )
 
     if booking.status != "cancelled":
+        if booking.promo_code_id is not None:
+            promo_result = await session.execute(
+                select(PromoCode)
+                .where(PromoCode.id == booking.promo_code_id)
+                .with_for_update()
+            )
+            promo = promo_result.scalar_one_or_none()
+            if promo is not None:
+                promo.used_count = max(0, (promo.used_count or 0) - 1)
         now = datetime.now(UTC)
         booking.status = "cancelled"
         booking.cancelled_at = now
@@ -308,6 +299,9 @@ async def get_owner_stats(
     revenue_by_day_map: dict[date, Decimal] = {day: Decimal("0") for day in day_list}
 
     total_revenue = Decimal("0")
+    gross_revenue = Decimal("0")
+    discounts_total = Decimal("0")
+    bookings_with_promo_count = 0
     revenue_this_month = Decimal("0")
     bookings_count = 0
     confirmed_in_period = 0
@@ -342,6 +336,10 @@ async def get_owner_stats(
             if is_confirmed:
                 confirmed_in_period += 1
                 total_revenue += price
+                gross_revenue += _as_decimal(booking.subtotal)
+                discounts_total += _as_decimal(booking.discount_amount)
+                if booking.promo_code is not None:
+                    bookings_with_promo_count += 1
                 if booking.hotel_id in hotel_revenue:
                     hotel_revenue[booking.hotel_id] += price
                 if created_date in revenue_by_day_map:
@@ -448,6 +446,9 @@ async def get_owner_stats(
         from_date=from_date,
         to_date=to_date,
         total_revenue=_money(total_revenue),
+        gross_revenue=_money(gross_revenue),
+        discounts_total=_money(discounts_total),
+        bookings_with_promo_count=bookings_with_promo_count,
         revenue_this_month=_money(revenue_this_month),
         bookings_count=bookings_count,
         active_bookings_count=active_bookings_count,

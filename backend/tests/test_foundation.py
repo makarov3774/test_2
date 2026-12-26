@@ -21,9 +21,11 @@ from app.models import (
     Favorite,
     Hotel,
     HotelPhoto,
+    PromoCode,
     Review,
     RoomBlock,
     RoomType,
+    SeasonalPrice,
     User,
 )
 from app.security import (
@@ -102,10 +104,13 @@ def test_models_and_schemas_importable() -> None:
         "reviews",
         "favorites",
         "room_blocks",
+        "seasonal_prices",
+        "promo_codes",
     }
     required_schema_names = [
         "Role",
         "BookingStatus",
+        "PromoDiscountType",
         "UserOut",
         "RegisterRequest",
         "LoginRequest",
@@ -119,6 +124,15 @@ def test_models_and_schemas_importable() -> None:
         "RoomTypeUpdateRequest",
         "RoomBlockOut",
         "RoomBlockCreateRequest",
+        "SeasonalPriceOut",
+        "SeasonalPriceCreateRequest",
+        "SeasonalPriceUpdateRequest",
+        "PromoCodeOut",
+        "PromoCodeCreateRequest",
+        "PromoCodeUpdateRequest",
+        "DailyPriceOut",
+        "PromoApplicationOut",
+        "PriceQuoteOut",
         "HotelSummary",
         "HotelDetail",
         "HotelCreateRequest",
@@ -194,6 +208,79 @@ def test_schema_validation_and_serialization() -> None:
 
     with pytest.raises(Exception):
         schemas.OwnerBookingUpdateRequest(status="confirmed")
+
+    promo = schemas.PromoCodeCreateRequest(
+        code="  welcome-10 ",
+        discount_type=schemas.PromoDiscountType.percent,
+        discount_value=10,
+        valid_from=date(2026, 1, 1),
+        valid_until=date(2026, 12, 31),
+    )
+    assert promo.code == "WELCOME-10"
+    assert promo.discount_type == schemas.PromoDiscountType.percent
+    assert promo.max_uses is None
+    assert promo.is_active is True
+
+    with pytest.raises(Exception, match="Код должен содержать"):
+        schemas.PromoCodeCreateRequest(
+            code="ab",
+            discount_type="percent",
+            discount_value=5,
+            valid_from=date(2026, 1, 1),
+            valid_until=date(2026, 12, 31),
+        )
+    with pytest.raises(Exception, match="Скидка в процентах"):
+        schemas.PromoCodeCreateRequest(
+            code="BADPERCENT",
+            discount_type="percent",
+            discount_value=101,
+            valid_from=date(2026, 1, 1),
+            valid_until=date(2026, 12, 31),
+        )
+    with pytest.raises(Exception, match="Дата начала действия"):
+        schemas.PromoCodeCreateRequest(
+            code="BADDATES",
+            discount_type="fixed",
+            discount_value=100,
+            valid_from=date(2026, 2, 1),
+            valid_until=date(2026, 1, 1),
+        )
+
+    seasonal = schemas.SeasonalPriceCreateRequest(
+        start_date=date(2027, 1, 1),
+        end_date=date(2027, 1, 5),
+        price_per_night=9000,
+        label="  Праздники  ",
+    )
+    assert seasonal.label == "Праздники"
+    assert schemas.SeasonalPriceCreateRequest(
+        start_date=date(2027, 1, 1),
+        end_date=date(2027, 1, 5),
+        price_per_night=0,
+        label="   ",
+    ).label is None
+    with pytest.raises(Exception, match="Дата начала должна быть раньше"):
+        schemas.SeasonalPriceCreateRequest(
+            start_date=date(2027, 1, 5),
+            end_date=date(2027, 1, 5),
+            price_per_night=100,
+        )
+
+    booking_request = schemas.BookingCreateRequest(
+        room_type_id=1,
+        check_in=date(2027, 1, 1),
+        check_out=date(2027, 1, 2),
+        guests=1,
+        promo_code="  stay10 ",
+    )
+    assert booking_request.promo_code == "STAY10"
+    assert schemas.BookingCreateRequest(
+        room_type_id=1,
+        check_in=date(2027, 1, 1),
+        check_out=date(2027, 1, 2),
+        guests=1,
+        promo_code="   ",
+    ).promo_code is None
 
     dt = datetime(2026, 12, 26, 10, 30, 15, 123456, tzinfo=UTC)
     user_out = schemas.UserOut(
@@ -437,9 +524,11 @@ async def test_seed_data_and_idempotency(db_session: AsyncSession) -> None:
     assert await _count(Amenity) == 14
     assert await _count(Hotel) == 6
     assert await _count(RoomType) == 21
-    assert await _count(Booking) == 27
+    assert await _count(Booking) == 28
     assert await _count(Review) == 19
     assert await _count(Favorite) == 4
+    assert await _count(SeasonalPrice) == 5
+    assert await _count(PromoCode) == 3
 
     users_result = await db_session.execute(select(User))
     users = {user.email: user for user in users_result.scalars().all()}
@@ -507,14 +596,58 @@ async def test_seed_data_and_idempotency(db_session: AsyncSession) -> None:
     assert bookings["SH-SEED-B026"].status == "cancelled"
     assert bookings["SH-SEED-B026"].cancelled_at is not None
 
+    seasonals_result = await db_session.execute(select(SeasonalPrice))
+    seasonals = {(s.room_type_id, s.start_date, s.end_date): s for s in seasonals_result.scalars().all()}
+    assert len(seasonals) == 5
+    assert any(s.label == "Новогодние праздники" for s in seasonals.values())
+    assert any(s.label == "Высокий летний сезон" for s in seasonals.values())
+
+    promos_result = await db_session.execute(select(PromoCode))
+    promos = {promo.code: promo for promo in promos_result.scalars().all()}
+    assert set(promos) == {"NEWYEAR10", "FIX1000", "SUMMER5"}
+    assert promos["NEWYEAR10"].discount_type == "percent"
+    assert promos["NEWYEAR10"].discount_value == Decimal("10.00")
+    assert promos["NEWYEAR10"].used_count == 1
+    assert promos["NEWYEAR10"].is_active is True
+    assert promos["FIX1000"].discount_type == "fixed"
+    assert promos["FIX1000"].used_count == 0
+    assert promos["SUMMER5"].max_uses == 2
+    assert promos["SUMMER5"].used_count == 0
+
+    b028 = bookings["SH-SEED-B028"]
+    assert b028.status == "confirmed"
+    assert b028.check_in == date(2027, 12, 27)
+    assert b028.check_out == date(2027, 12, 30)
+    assert b028.price_per_night == Decimal("29000.00")
+    assert b028.base_subtotal == Decimal("72000.00")
+    assert b028.subtotal == Decimal("87000.00")
+    assert b028.discount_amount == Decimal("8700.00")
+    assert b028.total_price == Decimal("78300.00")
+    assert b028.promo_code == "NEWYEAR10"
+    assert b028.promo_code_id == promos["NEWYEAR10"].id
+    assert b028.daily_prices is not None
+    assert len(b028.daily_prices) == 3
+    assert all(day["base_price"] == 24000.0 for day in b028.daily_prices)
+    assert all(day["price_per_night"] == 29000.0 for day in b028.daily_prices)
+    assert all(day["seasonal_label"] == "Новогодние праздники" for day in b028.daily_prices)
+
+    b027 = bookings["SH-SEED-B027"]
+    assert b027.base_subtotal == b027.subtotal == b027.total_price
+    assert b027.discount_amount == Decimal("0.00")
+    assert b027.promo_code is None and b027.promo_code_id is None
+    assert b027.daily_prices is not None and len(b027.daily_prices) == b027.nights
+    assert all(day["price_per_night"] == float(b027.price_per_night) for day in b027.daily_prices)
+
     # Idempotent second run: returns False and leaves data unchanged.
     second = await seed_data(db_session, today=date.today())
     assert second is False
     await db_session.commit()
     assert await _count(User) == 4
     assert await _count(Hotel) == 6
-    assert await _count(Booking) == 27
+    assert await _count(Booking) == 28
     assert await _count(Review) == 19
+    assert await _count(SeasonalPrice) == 5
+    assert await _count(PromoCode) == 3
 
 
 def test_alembic_initial_migration(tmp_path: Path) -> None:
@@ -544,6 +677,8 @@ def test_alembic_initial_migration(tmp_path: Path) -> None:
         "reviews",
         "favorites",
         "room_blocks",
+        "seasonal_prices",
+        "promo_codes",
         "alembic_version",
     }
     connection = sqlite3.connect(db_file)
@@ -559,8 +694,10 @@ def test_alembic_initial_migration(tmp_path: Path) -> None:
         }
         assert "ix_hotels_city_lower" in indexes
         assert "ix_bookings_room_dates_confirmed" in indexes
+        assert "ix_seasonal_prices_room_dates" in indexes
+        assert "ix_promo_codes_hotel_id" in indexes
         revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()
-        assert revision == ("0001_initial",)
+        assert revision == ("0002_seasonal_prices_promos",)
     finally:
         connection.close()
 

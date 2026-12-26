@@ -7,6 +7,8 @@ from decimal import Decimal
 from typing import Optional
 
 from sqlalchemy import (
+    JSON,
+    Boolean,
     CheckConstraint,
     Column,
     Date,
@@ -22,8 +24,10 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
     text,
+    true,
 )
 from sqlalchemy import Enum as SAEnum
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -47,6 +51,14 @@ BOOKING_STATUS_ENUM = SAEnum(
     "confirmed",
     "cancelled",
     name="booking_status",
+    native_enum=True,
+    create_constraint=True,
+    validate_strings=True,
+)
+PROMO_DISCOUNT_TYPE_ENUM = SAEnum(
+    "percent",
+    "fixed",
+    name="promo_discount_type",
     native_enum=True,
     create_constraint=True,
     validate_strings=True,
@@ -264,6 +276,13 @@ class Hotel(Base):
         passive_deletes=True,
         lazy="selectin",
     )
+    promo_codes: Mapped[list["PromoCode"]] = relationship(
+        "PromoCode",
+        back_populates="hotel",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="selectin",
+    )
 
     @property
     def primary_photo(self) -> str | None:
@@ -378,6 +397,14 @@ class RoomType(Base):
         passive_deletes=True,
         lazy="selectin",
     )
+    seasonal_prices: Mapped[list["SeasonalPrice"]] = relationship(
+        "SeasonalPrice",
+        back_populates="room_type",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="SeasonalPrice.start_date, SeasonalPrice.id",
+        lazy="selectin",
+    )
 
 
 Index("ix_room_types_hotel_id", RoomType.hotel_id)
@@ -394,6 +421,13 @@ class Booking(Base):
         CheckConstraint("rooms_count >= 1", name="ck_bookings_rooms_count"),
         CheckConstraint("price_per_night >= 0", name="ck_bookings_price_per_night"),
         CheckConstraint("total_price >= 0", name="ck_bookings_total_price"),
+        CheckConstraint("base_subtotal >= 0", name="ck_bookings_base_subtotal"),
+        CheckConstraint("subtotal >= 0", name="ck_bookings_subtotal"),
+        CheckConstraint(
+            "discount_amount >= 0 AND discount_amount <= subtotal",
+            name="ck_bookings_discount_amount",
+        ),
+        CheckConstraint("discount_amount <= subtotal", name="ck_bookings_discount_range"),
         CheckConstraint(
             "(status = 'cancelled' AND cancelled_at IS NOT NULL) OR "
             "(status = 'confirmed' AND cancelled_at IS NULL)",
@@ -426,7 +460,29 @@ class Booking(Base):
         Integer, nullable=False, default=1, server_default="1"
     )
     price_per_night: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    base_subtotal: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), nullable=False, default=Decimal("0.00"), server_default="0"
+    )
+    subtotal: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), nullable=False, default=Decimal("0.00"), server_default="0"
+    )
+    discount_amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), nullable=False, default=Decimal("0.00"), server_default="0"
+    )
     total_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    promo_code_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "promo_codes.id",
+            name="fk_bookings_promo_code_id_promo_codes",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
+    )
+    promo_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    daily_prices: Mapped[list[dict] | None] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=True
+    )
     status: Mapped[str] = mapped_column(
         BOOKING_STATUS_ENUM,
         nullable=False,
@@ -462,6 +518,11 @@ class Booking(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
         lazy="selectin",
+    )
+    promo_code_ref: Mapped["PromoCode | None"] = relationship(
+        "PromoCode",
+        back_populates="bookings",
+        foreign_keys=[promo_code_id],
     )
 
     @property
@@ -629,3 +690,107 @@ class RoomBlock(Base):
 
 
 Index("ix_room_blocks_room_dates", RoomBlock.room_type_id, RoomBlock.start_date, RoomBlock.end_date)
+
+
+class SeasonalPrice(Base):
+    __tablename__ = "seasonal_prices"
+    __table_args__ = (
+        CheckConstraint("start_date < end_date", name="ck_seasonal_prices_dates"),
+        CheckConstraint(
+            "price_per_night >= 0 AND price_per_night <= 1000000",
+            name="ck_seasonal_prices_price_per_night",
+        ),
+        Index("ix_seasonal_prices_room_dates", "room_type_id", "start_date", "end_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    room_type_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "room_types.id",
+            name="fk_seasonal_prices_room_type_id_room_types",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+    )
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    price_per_night: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    label: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=func.now(),
+    )
+
+    room_type: Mapped["RoomType"] = relationship(
+        "RoomType", back_populates="seasonal_prices", lazy="selectin"
+    )
+
+
+class PromoCode(Base):
+    __tablename__ = "promo_codes"
+    __table_args__ = (
+        UniqueConstraint("code", name="uq_promo_codes_code"),
+        CheckConstraint("discount_value > 0", name="ck_promo_codes_discount_value_positive"),
+        CheckConstraint(
+            "discount_type <> 'percent' OR discount_value <= 100",
+            name="ck_promo_codes_percent_range",
+        ),
+        CheckConstraint(
+            "discount_type <> 'fixed' OR discount_value <= 1000000",
+            name="ck_promo_codes_fixed_max",
+        ),
+        CheckConstraint("valid_from <= valid_until", name="ck_promo_codes_valid_range"),
+        CheckConstraint("max_uses IS NULL OR max_uses >= 1", name="ck_promo_codes_max_uses"),
+        CheckConstraint("used_count >= 0", name="ck_promo_codes_used_count"),
+        Index("ix_promo_codes_hotel_id", "hotel_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    hotel_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("hotels.id", name="fk_promo_codes_hotel_id_hotels", ondelete="CASCADE"),
+        nullable=False,
+    )
+    code: Mapped[str] = mapped_column(String(32), nullable=False)
+    discount_type: Mapped[str] = mapped_column(PROMO_DISCOUNT_TYPE_ENUM, nullable=False)
+    discount_value: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    valid_from: Mapped[date] = mapped_column(Date, nullable=False)
+    valid_until: Mapped[date] = mapped_column(Date, nullable=False)
+    max_uses: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    used_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=true()
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=func.now(),
+    )
+
+    hotel: Mapped["Hotel"] = relationship("Hotel", back_populates="promo_codes", lazy="selectin")
+    bookings: Mapped[list["Booking"]] = relationship(
+        "Booking",
+        back_populates="promo_code_ref",
+        foreign_keys="Booking.promo_code_id",
+        passive_deletes=True,
+    )

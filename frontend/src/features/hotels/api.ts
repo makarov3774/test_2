@@ -9,6 +9,7 @@ import type {
   HotelDetailParams,
   HotelSearchResponse,
   HotelSummary,
+  PriceQuote,
   ReviewPage,
   SearchParams,
 } from '../../types/api';
@@ -86,4 +87,27 @@ export function removeFavorite(hotelId: number): Promise<void> {
 
 export function createBooking(payload: BookingCreateRequest): Promise<Booking> {
   return apiClient.post<Booking>('/bookings', payload);
+}
+
+export function getPriceQuote(
+  roomTypeId: number,
+  params: {
+    check_in: string;
+    check_out: string;
+    rooms_count?: number;
+    promo_code?: string | null;
+  },
+): Promise<PriceQuote> {
+  const query: QueryParams = {
+    check_in: params.check_in,
+    check_out: params.check_out,
+  };
+  if (params.rooms_count !== undefined) {
+    query.rooms_count = params.rooms_count;
+  }
+  const promoCode = params.promo_code?.trim();
+  if (promoCode) {
+    query.promo_code = promoCode;
+  }
+  return apiClient.get<PriceQuote>(`/rooms/${roomTypeId}/price-quote`, query);
 }

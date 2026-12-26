@@ -658,6 +658,26 @@
   border-top: 1px solid var(--color-border);
 }
 
+.room-card__price {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.room-card__seasonal-badge {
+  white-space: normal;
+  text-align: left;
+}
+
+.room-card__base-price {
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
 .room-card__total {
   display: flex;
   flex-wrap: wrap;
@@ -701,6 +721,10 @@
     justify-content: flex-end;
   }
 
+  .room-card__price {
+    align-items: flex-end;
+  }
+
   .room-card__book {
     width: 100%;
   }
@@ -712,6 +736,83 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+  min-width: 0;
+}
+
+.booking-modal__promo {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.booking-modal__promo-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.booking-modal__promo-controls .input {
+  flex: 1 1 160px;
+  min-width: 0;
+  text-transform: uppercase;
+}
+
+.booking-modal__promo-applied {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  min-width: 0;
+}
+
+.booking-modal__promo-applied strong {
+  color: var(--color-text);
+  letter-spacing: 0.03em;
+  overflow-wrap: anywhere;
+}
+
+.booking-modal__quote {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.booking-modal__quote-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.booking-modal__quote-meta .badge {
+  white-space: normal;
+  text-align: left;
+}
+
+.booking-modal__quote-loading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface);
+  min-width: 0;
+}
+
+.booking-modal__loading-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
 }
 
 .booking-summary__card {
@@ -870,6 +971,22 @@
 .booking-success .booking-summary__card {
   width: 100%;
   text-align: left;
+}
+
+.booking-success__breakdown {
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+}
+
+.booking-summary__promo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  color: var(--color-success);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
 }
 
 .booking-summary__row {
@@ -1998,5 +2115,13 @@
 
   .booking-modal__row {
     align-items: flex-start;
+  }
+
+  .booking-modal__promo-controls .input {
+    flex-basis: 100%;
+  }
+
+  .booking-modal__promo-controls .btn {
+    flex: 1 1 auto;
   }
 }

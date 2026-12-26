@@ -14,6 +14,7 @@ from .routers import (
     meta,
     owner_dashboard,
     owner_hotels,
+    pricing,
     reviews,
     users,
 )
@@ -47,6 +48,7 @@ def create_app() -> FastAPI:
     application.include_router(users.router, prefix=api_prefix)
     application.include_router(meta.router, prefix=api_prefix)
     application.include_router(hotels.router, prefix=api_prefix)
+    application.include_router(pricing.router, prefix=api_prefix)
     application.include_router(favorites.router, prefix=api_prefix)
     application.include_router(bookings.router, prefix=api_prefix)
     application.include_router(reviews.router, prefix=api_prefix)

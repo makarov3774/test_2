@@ -88,6 +88,20 @@ export function formatDate(iso: string): string {
   return `${date.getDate()} ${MONTHS_SHORT[date.getMonth()]} ${date.getFullYear()}`;
 }
 
+/** «28 дек.» или «28 дек. 2026» — дата ночи без сдвига часового пояса. */
+export function formatPriceDate(iso: string, includeYear = false): string {
+  if (!iso) {
+    return '—';
+  }
+  const date = parseApiDate(iso);
+  if (!isValidDate(date)) {
+    return '—';
+  }
+  const day = date.getDate();
+  const month = MONTHS_SHORT[date.getMonth()];
+  return includeYear ? `${day} ${month} ${date.getFullYear()}` : `${day} ${month}`;
+}
+
 /** «12.01.2027» */
 export function formatDateShort(iso: string): string {
   if (!iso) {

@@ -1,19 +1,37 @@
-# Отчёт о локальной интеграционной проверке StayHub
+# Отчёт о финальной интеграционной проверке StayHub
 
-Дата: 2026-12-26. Ветка: `agent/task-11-975d465d`.
+Дата: 2026-12-26. Ветка: `agent/task-20-9c2ac3fe` (интеграция задач #13–#19: сезонные цены и промокоды).
 
-## Что проверялось
+## Сводка проверок
 
 | Проверка | Команда | Результат |
 |---|---|---|
-| Backend-тесты | `cd backend && .venv/bin/pytest -q` | **65 passed, 1 skipped** (пропущен `@pytest.mark.postgres` тест конкурентности, т.к. запуск был на SQLite; требуется PostgreSQL) |
-| Frontend-сборка | `cd frontend && npm run build` | **успешно** (`tsc -b && vite build`, 2128 модулей; предупреждение Vite о чанке > 500 kB) |
-| Frontend-тесты | `cd frontend && npm test -- --run` | **16 файлов, 77 passed** |
-| HTTP smoke (чистая SQLite + миграции + seed) | `python3 scripts/smoke.py --base-url http://127.0.0.1:8001` | **Smoke passed: 18 checks** |
-| Vite dev + proxy `/api` | `GET http://127.0.0.1:5173/`, `/api/health`, `/api/v1/hotels` | **200 OK**, SPA отдаётся, прокси работает |
-| Синтаксис/конфиги | `sh -n backend/entrypoint.sh`, разбор YAML `docker-compose.yml` | **OK** |
+| Backend-тесты (SQLite) | `cd backend && .venv/bin/pytest -q` | **152 passed, 2 skipped** за 177.08 с; пропущены 2 теста с `@pytest.mark.postgres` (нужен `TEST_DATABASE_URL`) |
+| Миграции SQLite | `alembic upgrade head` → `downgrade base` → `upgrade head` | **OK**, итоговая ревизия `0002_seasonal_prices_promos` |
+| Seed (SQLite) | `python -m app.seed` дважды после миграций | **OK, идемпотентно**: второй запуск данные не дублирует |
+| Seed counts | SQL-проверка после двойного seed | users **4**, hotels **6**, room_types **21**, bookings **28** (27 базовых + `SH-SEED-B028` с промокодом), reviews **19**, amenities **14**, favorites **4**, seasonal_prices **5**, promo_codes **3** (`NEWYEAR10`, `FIX1000`, `SUMMER5`) |
+| Frontend-сборка | `cd frontend && npm run build` | **успешно**: `tsc -b && vite build`, 2134 модуля, предупреждение Vite о чанке > 500 kB |
+| Frontend-тесты | `cd frontend && npm test -- --run` | **20 файлов, 123 passed** (Vitest + Testing Library + jsdom) |
+| HTTP smoke (свежая SQLite: миграции + seed + uvicorn `127.0.0.1:8124`) | `python3 scripts/smoke.py --base-url http://127.0.0.1:8124` | **Smoke passed: 31 checks** |
+| Повторный smoke на той же БД | тот же скрипт без пересоздания БД | **Smoke passed: 31 checks** (второй запуск: сработала вторая из двух seed-броней, доступных для отзыва) |
+| Третий smoke на той же БД | тот же скрипт без пересоздания БД | **Smoke passed: 30 checks** (сценарий отзыва пропущен: `[SKIP]`, т.к. обе seed-брони для отзыва уже использованы; все остальные проверки, включая сезонные цены/промокоды, прошли) |
+| Документация API | `GET /api/docs`, `GET /api/openapi.json` на живом backend | **200 OK**; OpenAPI содержит все новые эндпоинты сезонных цен, промокодов и `price-quote` |
+| Конфиги | парсер YAML `docker-compose.yml`, `sh -n backend/entrypoint.sh`, визуальная сверка Dockerfile/nginx | **OK**: сервисы `db`, `backend`, `frontend`, volume `pgdata`; синтаксис entrypoint корректен |
 
-## Результат smoke (18 проверок)
+## Что проверяет расширенный `scripts/smoke.py`
+
+Сохранены все 18 исходных проверок (health/docs/OpenAPI, демо-гость, регистрация/профиль, справочники, поиск/фильтры/сортировка, карточка отеля, избранное, отзыв, кабинет владельца, CRUD отеля/номера/блокировки, конфликт последнего номера, отмена/повторная бронь, 401 без токена). Добавлены сквозные проверки фичи:
+
+- сезонная цена на будущий период (`today + 500…3000` дней, свободный от других периодов): создание `201`, список, `PATCH`, пересечение с существующим периодом → `409`, дата начала в прошлом → `400`;
+- промокоды `percent` и `fixed` с уникальными кодами: создание `201`, нормализация `trim + UPPER`, дубль → `409`, `PATCH`, деактивация/активация, неактивный код → `400`, чужой промокод другого владельца → `400`;
+- публичный `GET /rooms/{id}/price-quote`: `daily_prices` по ночам, границы сезонного периода `[start_date, end_date)` (последняя ночь вне периода — базовая), `base_subtotal`/`subtotal`/`seasonal_adjustment`, скидки `percent` и `fixed`, `discount_amount`/`total_price`, ошибки неизвестного (`404`), чужого (`400`) и неактивного (`400`) кодов;
+- `GET /hotels/{id}?check_in&check_out&guests`: `total_price`, `base_total_price`, `average_price_per_night`, `has_seasonal_prices=True`, `min_price` отеля;
+- бронь гостем с сезонной ценой и промокодом: `base_subtotal`, `subtotal`, `discount_amount`, `promo_code`, `total_price`, `price_per_night`, `daily_prices`; рост `used_count`; повторная бронь/quote при `max_uses=1` → `409`; отмена → `used_count=0`; повторная бронь → `201`;
+- неизменность снимка брони: после `PATCH` сезонной цены и промокода, отмены, удаления промокода (`204`, `promo_code` в снимке сохраняется) и сезонной цены (`204`, `daily_prices` сохраняется) `GET /bookings/{id}` возвращает прежние суммы и детализацию; после удаления сезонной цены `price-quote` снова базовый;
+- `GET /owner/stats?period=30`: `gross_revenue`, `discounts_total`, `bookings_with_promo_count` присутствуют, имеют корректные типы, `gross_revenue >= total_revenue`, `gross_revenue - discounts_total ≈ total_revenue`, есть рост по созданной подтверждённой брони с промокодом;
+- очистка созданных промокодов/сезонных цен и `404` на удалённый промокод.
+
+## Результат smoke (31 проверка на свежей БД)
 
 ```text
 [OK] GET /api/health -> 200 {status: ok}
@@ -34,21 +52,35 @@
 [OK] Отмена брони -> 200 cancelled, cancelled_at заполнен
 [OK] После отмены место освободилось: повторная бронь -> 201
 [OK] Без токена приватный эндпоинт возвращает 401
+[OK] Сезонные цены: создание/список/PATCH, пересечение -> 409, прошлое -> 400
+[OK] Промокоды: percent/fixed создание и нормализация, дубль 409, PATCH, неактивный и чужой коды
+[OK] Price-quote: daily_prices и границы сезонного периода [start, end), base_subtotal/subtotal/seasonal_adjustment
+[OK] Price-quote: скидки percent (12%) и fixed (1500), нормализация кода, discount_amount и total_price
+[OK] Price-quote: неизвестный (404), чужой (400) и неактивный (400) промокоды
+[OK] GET /hotels/{id} с датами: total_price/base_total_price/average_price_per_night/has_seasonal_prices и min_price
+[OK] Бронь с сезонной ценой и промокодом: base_subtotal/subtotal/discount_amount/promo_code/total_price/price_per_night/daily_prices
+[OK] Промокод max_uses=1: used_count=1, повторная бронь и price-quote -> 409
+[OK] Отмена брони вернула used_count=0, повторная бронь с промокодом -> 201
+[OK] Снимок брони не меняется после PATCH сезонной цены и промокода
+[OK] Owner stats: gross_revenue/discounts_total/bookings_with_promo_count присутствуют, согласованы и растут после брони с промокодом
+[OK] Снимок брони неизменен после удаления сезонной цены и промокода; удаление -> 204, quote снова базовый
+[OK] Очистка промокодов: DELETE 204, удалённый код -> 404
 
-Smoke passed: 18 checks.
+Smoke passed: 31 checks.
 ```
 
-> Примечание: сценарий отзыва расходует одну из двух seed-броней `guest@stayhub.ru` с `can_review=true`. На уже использованной БД при повторном запуске smoke этот шаг будет пропущен (`[SKIP]`) — это ожидаемо; для полного набора из 18 проверок используйте свежую БД (`docker compose down -v` или новый файл SQLite).
+> Примечание: сценарий отзыва расходует одну из двух seed-броней `guest@stayhub.ru` с `can_review=true`. Поэтому второй запуск smoke на той же БД ещё проходит полностью (31 проверка), а начиная с третьего этот шаг будет пропущен (`[SKIP]`) — это ожидаемо; для полного набора из 31 проверки используйте свежую БД (`docker compose down -v` или новый файл SQLite). Остальные проверки, включая все проверки сезонных цен/промокодов, устойчивы к повторному запуску: используются уникальные коды/имена и будущие даты, созданные сущности удаляются.
 
-## Что не удалось выполнить в песочнице (ограничения среды)
+## Известные ограничения среды
 
-- **Docker / Docker Compose**: в среде нет Docker CLI и демона — `docker compose build/up`, реальные образы `backend`/`frontend`, healthcheck-и и сеть compose не запускались. Проверены синтаксис YAML, `Dockerfile`/`entrypoint.sh`/`nginx.conf` и локальный запуск тех же команд (Alembic + seed + uvicorn; Vite dev + proxy).
-- **PostgreSQL**: сервер PostgreSQL в песочнице отсутствует — live-прогон и backend-тесты выполнены на SQLite (`aiosqlite`), поэтому PostgreSQL-специфичный тест конкурентности `SELECT ... FOR UPDATE` пропущен (`1 skipped`). Код и миграции используют asyncpg/PostgreSQL в compose.
-- **Nginx**: бинарник nginx отсутствует — конфигурация проверена чтением/сверкой с маршрутами, проксирование проверено через Vite dev proxy на тех же путях `/api/*` без переписывания.
-- **Браузерный UI**: Chromium headless не запускается в песочнице (ENOENT для aarch64-сборки), поэтому UI проверен HTTP-запросами к Vite dev (страница `/` отдаёт 200) и юнит-тестами Vitest/Testing Library (77 тестов); полноценный браузерный E2E не выполнялся.
+- **PostgreSQL**: сервер PostgreSQL (`postgres`/`pg_ctl`/`pg_isready`/`psql`) в песочнице отсутствует, `/tmp/pgroot` не создан. Поэтому backend-тесты и live smoke выполнены на SQLite (`aiosqlite`), а 2 PostgreSQL-специфичных теста конкурентности (`@pytest.mark.postgres`: `SELECT ... FOR UPDATE` для последнего номера и `max_uses=1`) пропущены (`2 skipped`). На PostgreSQL отдельно не проверялись: `TEST_DATABASE_URL=... pytest -q`, миграции `0002` (включая `promo_discount_type` enum, `JSONB`, `ON DELETE SET NULL`) и seed. Код миграций и сервисов использует диалект-зависимые ветки `_maybe_for_update`/`JSONB`; на SQLite миграции `upgrade/downgrade/upgrade` и seed проверены.
+- **Docker / Docker Compose**: CLI и демон Docker в среде отсутствуют — `docker compose build/up`, реальные образы `backend`/`frontend`, healthcheck-и и сеть compose не запускались. Проверены YAML-структура `docker-compose.yml`, синтаксис `entrypoint.sh`, Dockerfile и `nginx.conf` визуально; локально выполнены те же шаги (Alembic + seed + uvicorn, Vite build/test).
+- **Nginx**: бинарник `nginx` отсутствует — конфигурация проверена чтением/сверкой с маршрутами, проксирование `/api` проверено на uvicorn напрямую и ранее через Vite dev proxy.
+- **Браузер / Chromium**: Chromium/Chrome в среде отсутствуют — полноценный браузерный E2E не выполнялся; UI проверен сборкой и 123 Vitest-тестами.
+- **Smoke на PostgreSQL**: живой smoke выполнен только на SQLite-инстансе (uvicorn на `127.0.0.1:8124`); на PostgreSQL не запускался по причине выше.
 
-## Исправленные интеграционные дефекты
+## Изменения задачи №20
 
-- Обновлён устаревший тест `backend/tests/test_foundation.py::test_auth_dependencies_and_endpoint_statuses`: публичные/owner-эндпоинты теперь возвращают 200 (а не 401/403) после реализации всех роутеров.
-- Актуализированы `docs/API_CONTRACT.md`, `docs/ARCHITECTURE.md`, `docs/DATA_MODEL.md`, `docs/DESIGN_SYSTEM.md` под фактическое поведение (формат кода `STH-XXXXXXXX`, Argon2, лимиты пагинации, подстрочный поиск города, `ceil(guests/capacity)`, статусы/сообщения ошибок, идемпотентная отмена, мета-алиасы, сортировки, fallback `average_rating`).
-- Добавлены `docker-compose.yml`, `.env.example`, `.gitignore`, `backend/Dockerfile`, `backend/.dockerignore`, `backend/entrypoint.sh`, `frontend/Dockerfile`, `frontend/.dockerignore`, `frontend/nginx.conf`, `scripts/smoke.py` и полный `README.md`.
+- `scripts/smoke.py`: расширен с 18 до 31 проверки (все исходные проверки сохранены), добавлены сквозные сценарии сезонных цен, промокодов, `price-quote`, карточки отеля с датами, брони со снимком, `used_count`, неизменности снимка после изменения/удаления справочников и новых полей статистики владельца; сценарий устойчив к повторному запуску.
+- `docs/SMOKE_REPORT.md`: актуализирован по результатам финальной проверки.
+- `README.md`, `docs/API_CONTRACT.md`, `docs/DATA_MODEL.md`, `docs/ARCHITECTURE.md`, `docs/DESIGN_SYSTEM.md`: синхронизированы с фактической реализацией сезонных цен/промокодов (описание возможностей, seed-данных, эндпоинтов, контрактов и фактических расчётов).

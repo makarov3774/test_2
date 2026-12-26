@@ -60,6 +60,9 @@ export default function OwnerDashboardPage() {
   });
 
   const stats = statsQuery.data;
+  const grossRevenue = stats?.gross_revenue ?? 0;
+  const discountsTotal = stats?.discounts_total ?? 0;
+  const bookingsWithPromo = stats?.bookings_with_promo_count ?? 0;
 
   return (
     <OwnerShell>
@@ -117,7 +120,7 @@ export default function OwnerDashboardPage() {
               <StatCard
                 label="Доход за период"
                 value={formatCurrency(stats.total_revenue)}
-                hint={`${formatDateShort(stats.from_date)} — ${formatDateShort(stats.to_date)}`}
+                hint={`С учётом сезонных цен и скидок · ${formatDateShort(stats.from_date)} — ${formatDateShort(stats.to_date)}`}
                 icon={Wallet}
                 accent="primary"
               />
@@ -162,6 +165,31 @@ export default function OwnerDashboardPage() {
                 accent="primary"
               />
             </section>
+
+            <Card className="owner-revenue-breakdown">
+              <div className="owner-card-heading">
+                <div>
+                  <h2 className="owner-card-title">Детализация выручки</h2>
+                  <p className="owner-card-subtitle">
+                    Суммы по подтверждённым бронированиям за период
+                  </p>
+                </div>
+              </div>
+              <dl className="owner-revenue-breakdown__grid">
+                <div className="owner-revenue-breakdown__item">
+                  <dt>До скидок</dt>
+                  <dd>{formatCurrency(grossRevenue)}</dd>
+                </div>
+                <div className="owner-revenue-breakdown__item">
+                  <dt>Скидки по промокодам</dt>
+                  <dd>{formatCurrency(discountsTotal)}</dd>
+                </div>
+                <div className="owner-revenue-breakdown__item">
+                  <dt>Броней с промокодом</dt>
+                  <dd>{bookingsWithPromo}</dd>
+                </div>
+              </dl>
+            </Card>
 
             <div className="owner-charts-grid">
               <Card className="owner-chart-card">
