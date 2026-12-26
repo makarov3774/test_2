@@ -1,20 +1,21 @@
 # Отчёт о финальной интеграционной проверке StayHub
 
-Дата: 2026-12-26. Ветка: `agent/task-20-9c2ac3fe` (интеграция задач #13–#19: сезонные цены и промокоды).
+Дата: 2026-12-26. Ветка: `main` (интеграция задач #13–#20: сезонные цены и промокоды; ветка задачи #20 `agent/task-20-9c2ac3fe` + финальная доработка конкурентности промокодов).
 
 ## Сводка проверок
 
 | Проверка | Команда | Результат |
 |---|---|---|
-| Backend-тесты (SQLite) | `cd backend && .venv/bin/pytest -q` | **152 passed, 2 skipped** за 177.08 с; пропущены 2 теста с `@pytest.mark.postgres` (нужен `TEST_DATABASE_URL`) |
+| Backend-тесты (SQLite) | `cd backend && .venv/bin/pytest -q` | **152 passed, 2 skipped**; пропущены 2 теста с `@pytest.mark.postgres` (нужен `TEST_DATABASE_URL`) |
+| Backend-тесты (PostgreSQL 16) | `TEST_DATABASE_URL=postgresql+asyncpg://stayhub@127.0.0.1:5433/stayhub_test .venv/bin/pytest -q` | **154 passed** (включая оба `@pytest.mark.postgres` теста конкурентности: последний номер и `max_uses=1`) |
 | Миграции SQLite | `alembic upgrade head` → `downgrade base` → `upgrade head` | **OK**, итоговая ревизия `0002_seasonal_prices_promos` |
-| Seed (SQLite) | `python -m app.seed` дважды после миграций | **OK, идемпотентно**: второй запуск данные не дублирует |
+| Миграции PostgreSQL | `alembic upgrade head` → `downgrade base` → `upgrade head` на чистой БД | **OK**: `promo_discount_type` enum, `JSONB`, `ON DELETE SET NULL`, backfill и downgrade работают |
+| Seed (SQLite и PostgreSQL) | `python -m app.seed` дважды после миграций | **OK, идемпотентно**: второй запуск данные не дублирует |
 | Seed counts | SQL-проверка после двойного seed | users **4**, hotels **6**, room_types **21**, bookings **28** (27 базовых + `SH-SEED-B028` с промокодом), reviews **19**, amenities **14**, favorites **4**, seasonal_prices **5**, promo_codes **3** (`NEWYEAR10`, `FIX1000`, `SUMMER5`) |
 | Frontend-сборка | `cd frontend && npm run build` | **успешно**: `tsc -b && vite build`, 2134 модуля, предупреждение Vite о чанке > 500 kB |
 | Frontend-тесты | `cd frontend && npm test -- --run` | **20 файлов, 123 passed** (Vitest + Testing Library + jsdom) |
-| HTTP smoke (свежая SQLite: миграции + seed + uvicorn `127.0.0.1:8124`) | `python3 scripts/smoke.py --base-url http://127.0.0.1:8124` | **Smoke passed: 31 checks** |
-| Повторный smoke на той же БД | тот же скрипт без пересоздания БД | **Smoke passed: 31 checks** (второй запуск: сработала вторая из двух seed-броней, доступных для отзыва) |
-| Третий smoke на той же БД | тот же скрипт без пересоздания БД | **Smoke passed: 30 checks** (сценарий отзыва пропущен: `[SKIP]`, т.к. обе seed-брони для отзыва уже использованы; все остальные проверки, включая сезонные цены/промокоды, прошли) |
+| HTTP smoke (PostgreSQL: миграции + seed + uvicorn `127.0.0.1:8123`) | `python3 scripts/smoke.py --base-url http://127.0.0.1:8123` | **Smoke passed: 31 checks** |
+| HTTP smoke (свежая SQLite, прогон задачи #20) | `python3 scripts/smoke.py --base-url http://127.0.0.1:8124` | **Smoke passed: 31 checks**; повторный запуск на той же БД — 31, третий — 30 (ожидаемый `[SKIP]` сценария отзыва после исчерпания двух seed-броней) |
 | Документация API | `GET /api/docs`, `GET /api/openapi.json` на живом backend | **200 OK**; OpenAPI содержит все новые эндпоинты сезонных цен, промокодов и `price-quote` |
 | Конфиги | парсер YAML `docker-compose.yml`, `sh -n backend/entrypoint.sh`, визуальная сверка Dockerfile/nginx | **OK**: сервисы `db`, `backend`, `frontend`, volume `pgdata`; синтаксис entrypoint корректен |
 
@@ -71,16 +72,26 @@ Smoke passed: 31 checks.
 
 > Примечание: сценарий отзыва расходует одну из двух seed-броней `guest@stayhub.ru` с `can_review=true`. Поэтому второй запуск smoke на той же БД ещё проходит полностью (31 проверка), а начиная с третьего этот шаг будет пропущен (`[SKIP]`) — это ожидаемо; для полного набора из 31 проверки используйте свежую БД (`docker compose down -v` или новый файл SQLite). Остальные проверки, включая все проверки сезонных цен/промокодов, устойчивы к повторному запуску: используются уникальные коды/имена и будущие даты, созданные сущности удаляются.
 
+## Конкурентность промокодов на PostgreSQL
+
+При финальной проверке на PostgreSQL выявился дефект: из-за `lazy="selectin"` у связей `PromoCode`/`Hotel` объект промокода мог попасть в identity map сессии до `SELECT ... FOR UPDATE`, и при ожидании блокировки ORM возвращал устаревший `used_count=0`. Два параллельных бронирования с `max_uses=1` оба получали `201`, счётчик терял одно использование.
+
+Исправление: в `pricing_service.resolve_promo` запрос выполняется с `execution_options(populate_existing=True)`, поэтому результат `FOR UPDATE` обновляет атрибуты уже загруженного экземпляра. После исправления `test_concurrent_promo_max_uses_one_on_postgres` и полный PostgreSQL-прогон (154 passed) зелёные.
+
 ## Известные ограничения среды
 
-- **PostgreSQL**: сервер PostgreSQL (`postgres`/`pg_ctl`/`pg_isready`/`psql`) в песочнице отсутствует, `/tmp/pgroot` не создан. Поэтому backend-тесты и live smoke выполнены на SQLite (`aiosqlite`), а 2 PostgreSQL-специфичных теста конкурентности (`@pytest.mark.postgres`: `SELECT ... FOR UPDATE` для последнего номера и `max_uses=1`) пропущены (`2 skipped`). На PostgreSQL отдельно не проверялись: `TEST_DATABASE_URL=... pytest -q`, миграции `0002` (включая `promo_discount_type` enum, `JSONB`, `ON DELETE SET NULL`) и seed. Код миграций и сервисов использует диалект-зависимые ветки `_maybe_for_update`/`JSONB`; на SQLite миграции `upgrade/downgrade/upgrade` и seed проверены.
+- **PostgreSQL**: проверен локальный PostgreSQL 16 из `/tmp/pgroot` на `127.0.0.1:5433` — на нём выполнены backend-тесты (154 passed, включая оба `@pytest.mark.postgres`), миграции `upgrade/downgrade/upgrade`, двойной seed и живой smoke (31 checks). Других ограничений по PostgreSQL нет.
 - **Docker / Docker Compose**: CLI и демон Docker в среде отсутствуют — `docker compose build/up`, реальные образы `backend`/`frontend`, healthcheck-и и сеть compose не запускались. Проверены YAML-структура `docker-compose.yml`, синтаксис `entrypoint.sh`, Dockerfile и `nginx.conf` визуально; локально выполнены те же шаги (Alembic + seed + uvicorn, Vite build/test).
 - **Nginx**: бинарник `nginx` отсутствует — конфигурация проверена чтением/сверкой с маршрутами, проксирование `/api` проверено на uvicorn напрямую и ранее через Vite dev proxy.
 - **Браузер / Chromium**: Chromium/Chrome в среде отсутствуют — полноценный браузерный E2E не выполнялся; UI проверен сборкой и 123 Vitest-тестами.
-- **Smoke на PostgreSQL**: живой smoke выполнен только на SQLite-инстансе (uvicorn на `127.0.0.1:8124`); на PostgreSQL не запускался по причине выше.
 
 ## Изменения задачи №20
 
 - `scripts/smoke.py`: расширен с 18 до 31 проверки (все исходные проверки сохранены), добавлены сквозные сценарии сезонных цен, промокодов, `price-quote`, карточки отеля с датами, брони со снимком, `used_count`, неизменности снимка после изменения/удаления справочников и новых полей статистики владельца; сценарий устойчив к повторному запуску.
 - `docs/SMOKE_REPORT.md`: актуализирован по результатам финальной проверки.
 - `README.md`, `docs/API_CONTRACT.md`, `docs/DATA_MODEL.md`, `docs/ARCHITECTURE.md`, `docs/DESIGN_SYSTEM.md`: синхронизированы с фактической реализацией сезонных цен/промокодов (описание возможностей, seed-данных, эндпоинтов, контрактов и фактических расчётов).
+
+## Финальная доработка при интеграции в `main`
+
+- `backend/app/services/pricing_service.py`: `resolve_promo` выполняет запрос с `populate_existing=True`, чтобы блокировка `FOR UPDATE` не теряла свежий `used_count` из-за заранее загруженного identity map (исправление гонки `max_uses=1` на PostgreSQL).
+- `docs/SMOKE_REPORT.md`: добавлены результаты реального PostgreSQL-прогона (154 passed, миграции, seed, smoke 31 checks).

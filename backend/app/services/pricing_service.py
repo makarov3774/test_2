@@ -68,6 +68,10 @@ async def resolve_promo(
         is_sqlite = bind.dialect.name == "sqlite"
     if for_update and not is_sqlite:
         stmt = stmt.with_for_update()
+    # Relationships on PromoCode/Hotel use lazy="selectin", so the identity map
+    # may already hold a stale PromoCode loaded before the row lock. Force the
+    # FOR UPDATE result to refresh the instance attributes.
+    stmt = stmt.execution_options(populate_existing=True)
 
     result = await session.execute(stmt)
     promo = result.scalar_one_or_none()
