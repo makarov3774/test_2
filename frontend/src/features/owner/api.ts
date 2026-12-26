@@ -10,11 +10,17 @@ import type {
   OwnerHotelSummary,
   OwnerHotelUpdateRequest,
   OwnerStats,
+  PromoCode,
+  PromoCodeCreateRequest,
+  PromoCodeUpdateRequest,
   RoomBlock,
   RoomBlockCreateRequest,
   RoomType,
   RoomTypeCreateRequest,
   RoomTypeUpdateRequest,
+  SeasonalPrice,
+  SeasonalPriceCreateRequest,
+  SeasonalPriceUpdateRequest,
   StatsPeriod,
 } from '../../types/api';
 
@@ -32,6 +38,8 @@ export const ownerKeys = {
   }) => ['owner-bookings', params] as const,
   amenities: ['amenities'] as const,
   roomBlocks: (roomId: number) => ['room-blocks', roomId] as const,
+  seasonalPrices: (roomId: number) => ['seasonal-prices', roomId] as const,
+  promos: (hotelId: number) => ['promos', hotelId] as const,
 };
 
 export function fetchOwnerStats(period: StatsPeriod): Promise<OwnerStats> {
@@ -119,4 +127,48 @@ export function cancelOwnerBooking(
 
 export function fetchAmenitiesCatalog(): Promise<Amenity[]> {
   return get<Amenity[]>('/amenities');
+}
+
+export function fetchSeasonalPrices(roomId: number): Promise<SeasonalPrice[]> {
+  return get<SeasonalPrice[]>(`/owner/rooms/${roomId}/seasonal-prices`);
+}
+
+export function createSeasonalPrice(
+  roomId: number,
+  payload: SeasonalPriceCreateRequest,
+): Promise<SeasonalPrice> {
+  return post<SeasonalPrice>(`/owner/rooms/${roomId}/seasonal-prices`, payload);
+}
+
+export function updateSeasonalPrice(
+  id: number,
+  payload: SeasonalPriceUpdateRequest,
+): Promise<SeasonalPrice> {
+  return patch<SeasonalPrice>(`/owner/seasonal-prices/${id}`, payload);
+}
+
+export function removeSeasonalPrice(id: number): Promise<void> {
+  return deleteRequest<void>(`/owner/seasonal-prices/${id}`);
+}
+
+export function fetchPromoCodes(hotelId: number): Promise<PromoCode[]> {
+  return get<PromoCode[]>(`/owner/hotels/${hotelId}/promos`);
+}
+
+export function createPromoCode(
+  hotelId: number,
+  payload: PromoCodeCreateRequest,
+): Promise<PromoCode> {
+  return post<PromoCode>(`/owner/hotels/${hotelId}/promos`, payload);
+}
+
+export function updatePromoCode(
+  id: number,
+  payload: PromoCodeUpdateRequest,
+): Promise<PromoCode> {
+  return patch<PromoCode>(`/owner/promos/${id}`, payload);
+}
+
+export function removePromoCode(id: number): Promise<void> {
+  return deleteRequest<void>(`/owner/promos/${id}`);
 }
