@@ -22,6 +22,8 @@
 | Рейтинг отзыва | целое `1..10` |
 | Звёздность отеля | целое `1..5` |
 
+**Сезонные цены и промокоды.** Период сезонной цены `[start_date, end_date)` — `start_date` включительно, `end_date` exclusive (как и ночь выезда). Промокод действует по UTC-дате применения включительно: `valid_from <= сегодня UTC <= valid_until`. Деньги в расчётах округляются до 2 знаков `ROUND_HALF_UP`; в частности, цена каждой ночи округляется до 2 знаков до суммирования.
+
 **Деньги в JSON.** Пример: `"price_per_night": 12500.0`, `"total_price": 37500.0`. Числа округляются до 2 знаков; хвостовые нули в JSON не гарантируются (валидный JSON number). Frontend форматирует деньги для отображения по правилам `DESIGN_SYSTEM.md`.
 
 **Дата-время.** Backend всегда сериализует `datetime` в UTC с `Z` (без миллисекунд). Frontend парсит стандартным `new Date(...)` и отображает в локальном времени.
@@ -41,9 +43,10 @@
 - Роли: `guest` | `owner`. Роль задаётся при регистрации (по умолчанию `guest`; `owner` разрешён). Смена роли через API не предусмотрена.
 - Пользователь загружается из БД по `sub` при каждом запросе; роль берётся из БД.
 - **Публичные эндпоинты с необязательным Bearer**: `GET /hotels`, `GET /hotels/{id}`. Если заголовок `Authorization` отсутствует — анонимный доступ (`is_favorite=false`). Если заголовок передан, но токен невалиден/просрочен — **401**.
+- **Публичные эндпоинты без Bearer**: `GET /rooms/{room_type_id}/price-quote` (расчёт цены не требует авторизации; переданный заголовок не используется).
 - **Обязательный Bearer** на всех остальных непубличных эндпоинтах: `auth/me`, `users/me`, favorite-эндпоинты, favorites, bookings, reviews, все `/owner/*`.
 - **Guard роли**: все `/owner/*` требуют `role=owner`. Аутентифицированный `guest` получает **403** `{"detail": "Недостаточно прав"}`.
-- **Владение ресурсами**: чужой отель/номер/блок/бронь для владельца или чужая бронь для гостя → **404** (не раскрываем существование ресурса). Исключения: нарушение роли → 403.
+- **Владение ресурсами**: чужой отель/категория/сезонная цена/промокод/блок/бронь для владельца или чужая бронь для гостя → **404** (не раскрываем существование ресурса). Исключения: нарушение роли → 403.
 - Права отмены брони: владелец брони (гость) **или** владелец отеля, к которому относится бронь.
 
 ## 3. Ошибки
@@ -58,7 +61,7 @@
 
 Ошибка валидации 422 бывает двух видов:
 - стандартный список Pydantic/FastAPI — для ошибок типов/диапазонов/полей схем и query-параметров;
-- строка `{"detail": "..."}` — для прикладных проверок, которые явно возвращают 422 (`POST /reviews` — короткий комментарий; `GET /owner/rooms/{id}/blocks` — только один из `from_date`/`to_date`; `PATCH /users/me` — пустой `full_name`).
+- строка `{"detail": "..."}` — для прикладных проверок, которые явно возвращают 422 (`POST /reviews` — короткий комментарий; `GET /owner/rooms/{id}/blocks` — только один из `from_date`/`to_date`; `PATCH /users/me` — пустой `full_name`; проверки промокодов/сезонных цен, кроме Pydantic-валидаторов дат и длин).
 
 ```json
 {
@@ -83,11 +86,11 @@ Frontend: для 400–409 показывает `detail` (если строка)
 | 200 | Успешный GET/PATCH, идемпотентный POST (favorite уже существует) |
 | 201 | Создан новый ресурс (register, booking, review, owner hotel/room/block, favorite) |
 | 204 | Успешное удаление/снятие из избранного, тело пустое |
-| 400 | Бизнес-правило нарушено (гости > вместимость, блок > total_units, отзыв не положен) |
+| 400 | Бизнес-правило нарушено (гости > вместимость, блок > total_units, отзыв не положен, неактивный/неподходящий промокод, дата сезонной цены в прошлом) |
 | 401 | Нет токена, невалидный/просроченный токен, неверные email/пароль |
 | 403 | Недостаточно прав по роли (`guest` на `/owner/*`) |
-| 404 | Ресурс не найден **или** принадлежит другому пользователю/владельцу |
-| 409 | Конфликт: дубль email, нет доступных номеров, удаление с бронями, дубль отзыва |
+| 404 | Ресурс не найден **или** принадлежит другому пользователю/владельцу (включая сезонные цены, промокоды, неизвестный код промокода) |
+| 409 | Конфликт: дубль email, нет доступных номеров, удаление с бронями, дубль отзыва, пересечение сезонных периодов, дубль/исчерпание промокода, лимит меньше использованного |
 | 422 | Ошибка валидации Pydantic/query-параметров, а также отдельные прикладные проверки, возвращающие `{"detail": "..."}` |
 
 ### 3.3. Точные сообщения (фактические тексты backend)
@@ -95,10 +98,15 @@ Frontend: для 400–409 показывает `detail` (если строка)
 | Код | Сообщение `detail` | Где |
 |---|---|---|
 | 400 | `Слишком много гостей для выбранного количества номеров` | `POST /bookings` |
-| 400 | `Дата заезда не может быть в прошлом` | `POST /bookings` |
+| 400 | `Дата заезда не может быть в прошлом` | `POST /bookings`, `GET /rooms/{id}/price-quote` |
+| 400 | `Дата начала не может быть в прошлом` | `POST /owner/rooms/{id}/seasonal-prices`, `PATCH /owner/seasonal-prices/{id}` (если `start_date` передан и изменён на прошедшую дату) |
 | 400 | `Параметры check_in и check_out должны передаваться вместе` | `GET /hotels`, `GET /hotels/{id}` |
 | 400 | `Дата заезда должна быть раньше даты выезда` | `GET /hotels`, `GET /hotels/{id}` |
 | 400 | `Минимальная цена не может быть больше максимальной` | `GET /hotels` |
+| 400 | `Промокод не действует для этого отеля` | `POST /bookings`, `GET /rooms/{id}/price-quote` |
+| 400 | `Промокод неактивен` | `POST /bookings`, `GET /rooms/{id}/price-quote` |
+| 400 | `Промокод ещё не действует` | `POST /bookings`, `GET /rooms/{id}/price-quote` |
+| 400 | `Срок действия промокода истёк` | `POST /bookings`, `GET /rooms/{id}/price-quote` |
 | 400 | `Неизвестное удобство: <code>` | `POST /owner/hotels`, `PATCH /owner/hotels/{id}` |
 | 400 | `Количество блокируемых номеров превышает общее количество номеров категории` | `POST /owner/rooms/{id}/blocks` |
 | 400 | `Дата начала блокировки не может быть в прошлом` | `POST /owner/rooms/{id}/blocks` |
@@ -111,22 +119,34 @@ Frontend: для 400–409 показывает `detail` (если строка)
 | 401 | `Срок действия токена истёк` | истёкший JWT |
 | 401 | `Неверный email или пароль` | `POST /auth/login` |
 | 403 | `Недостаточно прав` | `guest` на `/owner/*` |
-| 404 | `Отель не найден` | отель не найден/чужой (owner), favorite-операции с отелем |
-| 404 | `Категория номера не найдена` | категория не найдена/удалена/чужая в комнатах и блокировках; `POST /bookings` |
+| 404 | `Отель не найден` | отель не найден/чужой (owner), favorite-операции с отелем, промокоды отеля |
+| 404 | `Категория номера не найдена` | категория не найдена/удалена/чужая в комнатах, блокировках и сезонных ценах; `POST /bookings`; `GET /rooms/{id}/price-quote` |
 | 404 | `Бронирование не найдено` | бронь не найдена/чужая |
 | 404 | `Блокировка не найдена` | удаление блока: не найден/чужой |
+| 404 | `Сезонная цена не найдена` | `PATCH`/`DELETE /owner/seasonal-prices/{id}`: нет/чужая категория |
+| 404 | `Промокод не найден` | `PATCH`/`DELETE /owner/promos/{id}`; `POST /bookings` и `GET /rooms/{id}/price-quote` при неизвестном коде |
 | 409 | `Пользователь с таким email уже зарегистрирован` | `POST /auth/register` |
 | 409 | `На выбранные даты нет свободных номеров этой категории` | `POST /bookings` |
 | 409 | `Недостаточно доступных номеров для блокировки` | `POST /owner/rooms/{id}/blocks` |
+| 409 | `Период сезонной цены пересекается с существующим` | `POST /owner/rooms/{id}/seasonal-prices`, `PATCH /owner/seasonal-prices/{id}` |
+| 409 | `Промокод с таким кодом уже существует` | `POST /owner/hotels/{id}/promos`, `PATCH /owner/promos/{id}` |
+| 409 | `Лимит использований промокода исчерпан` | `POST /bookings`, `GET /rooms/{id}/price-quote` |
+| 409 | `Лимит использований не может быть меньше уже использованного количества` | `PATCH /owner/promos/{id}` |
 | 409 | `Нельзя удалить отель, по которому есть бронирования` | `DELETE /owner/hotels/{id}` |
 | 409 | `Нельзя удалить категорию: есть активные бронирования` | `DELETE /owner/rooms/{id}` |
 | 409 | `Нельзя уменьшить количество номеров: есть активные бронирования или блокировки` | `PATCH /owner/rooms/{id}` |
 | 409 | `Вы уже оставили отзыв` | `POST /reviews` |
 | 422 | `Поле full_name не может быть пустым` | `PATCH /users/me` (`full_name: null` или пустая строка) |
-| 422 | `Дата заезда должна быть раньше даты выезда` | `POST /bookings` (Pydantic-валидатор, `detail` — список) |
-| 422 | `Дата начала должна быть раньше даты окончания` | `POST /owner/rooms/{id}/blocks` (Pydantic-валидатор, `detail` — список) |
+| 422 | `Дата заезда должна быть раньше даты выезда` | `POST /bookings` (Pydantic-валидатор, `detail` — список); `GET /rooms/{id}/price-quote` (`detail` — строка) |
+| 422 | `Дата начала должна быть раньше даты окончания` | `POST /owner/rooms/{id}/blocks` и `POST /owner/rooms/{id}/seasonal-prices` (Pydantic-валидатор, `detail` — список); `PATCH /owner/seasonal-prices/{id}` при нарушении после применения изменений (`detail` — строка) |
 | 422 | `Параметры from_date и to_date должны передаваться вместе` | `GET /owner/rooms/{id}/blocks` (`detail` — строка) |
 | 422 | `Комментарий должен содержать минимум 3 символа` | `POST /reviews` (`detail` — строка) |
+| 422 | `Код должен содержать 3–32 символа: латиница A-Z, цифры, дефис или подчёркивание` | `POST /owner/hotels/{id}/promos`, `PATCH /owner/promos/{id}` (`detail` — строка) |
+| 422 | `Скидка в процентах должна быть больше 0 и не превышать 100` | `POST /owner/hotels/{id}/promos`, `PATCH /owner/promos/{id}` (`detail` — строка) |
+| 422 | `Фиксированная скидка должна быть больше 0 и не превышать 1 000 000` | `POST /owner/hotels/{id}/promos`, `PATCH /owner/promos/{id}` (`detail` — строка) |
+| 422 | `Дата начала действия не может быть позже даты окончания` | `POST /owner/hotels/{id}/promos`, `PATCH /owner/promos/{id}` (`detail` — строка) |
+
+Порядок проверки промокода в `POST /bookings` и `GET /rooms/{id}/price-quote`: найден по нормализованному коду (`404`) → отель промокода совпадает с отелем категории (`400`) → `is_active = true` (`400`) → `valid_from <= сегодня UTC <= valid_until` (`400`) → `max_uses IS NULL OR used_count < max_uses` (`409`). `GET /rooms/{id}/price-quote` — read-only и не увеличивает `used_count`; ошибка промокода в `POST /bookings` откатывает транзакцию и не создаёт бронь.
 
 Повторная отмена брони (и гостем через `POST /bookings/{id}/cancel`, и владельцем через `PATCH /owner/bookings/{id}`) **идемпотентна**: возвращается `200` с прежним `cancelled_at`; `409` при этом не используется.
 
@@ -140,6 +160,7 @@ Frontend: для 400–409 показывает `detail` (если строка)
 | `BookingStatus` | `confirmed`, `cancelled` |
 | `HotelSort` | `popular`, `price_asc`, `price_desc`, `rating_desc` |
 | `StatsPeriod` | `30`, `90`, `365` (целое; query `period=30\|90\|365`) |
+| `PromoDiscountType` | `percent`, `fixed` |
 
 ### 4.2. Пагинация
 
@@ -212,7 +233,7 @@ interface Paginated<T> {
 | `stars` | int | нет | Звёздность 1..5 |
 | `rating` | number | нет | Рейтинг 0.0..10.0 (1 знак) — среднее отзывов отеля; `0.0` без отзывов |
 | `reviews_count` | int | нет | Число отзывов |
-| `min_price` | number | нет | Минимальная цена за ночь, ₽ (2 знака). Без дат / для недоступного отеля — минимальная базовая цена среди активных категорий (`0.0` если категорий нет); при датах для доступного (`available=true`) — минимальная цена категории, у которой `available_units >= ceil(guests / capacity)` (минимум 1 номер) |
+| `min_price` | number | нет | Минимальная цена за ночь, ₽ (2 знака). Без дат — минимальная базовая цена среди активных категорий (`0.0` если категорий нет). При датах для доступного (`available=true`) — минимальное `average_price_per_night` среди категорий, у которых `available_units >= ceil(guests / capacity)` (с учётом сезонных цен, см. §4.9); если подходящих категорий нет — базовая минимальная цена среди активных категорий |
 | `primary_photo` | string | **да** | URL первого фото (position asc, id asc) или `null` |
 | `amenity_codes` | string[] | нет | Коды удобств отеля (сортировка `code ASC`) |
 | `is_favorite` | boolean | нет | В избранном у текущего пользователя (`false` для анонима) |
@@ -229,11 +250,14 @@ interface Paginated<T> {
 | `capacity` | int | нет | Вместимость (гостей в одном номере) |
 | `beds` | string | нет | Описание кроватей (например «1 двуспальная кровать») |
 | `size_m2` | number | нет | Площадь, м² (1 знак) |
-| `price_per_night` | number | нет | Цена за ночь, ₽ (2 знака) |
+| `price_per_night` | number | нет | Базовая цена за ночь, ₽ (2 знака); всегда `room_types.price_per_night` |
 | `total_units` | int | нет | Всего номеров категории |
 | `amenities` | string[] | нет | Коды удобств категории (по алфавиту) |
 | `available_units` | int | нет | Свободных единиц на весь диапазон `[check_in, check_out)`. Без дат = `total_units`. С датами — минимум свободных номеров по ночам диапазона (не зависит от `guests`; при переполнении — `0`) |
-| `total_price` | number | **да** | `price_per_night × nights × ceil(guests / capacity)` (число требуемых номеров, минимум 1; без `guests` — 1) при заданных датах, иначе `null` |
+| `total_price` | number | **да** | При заданных датах — итоговая стоимость по сезонным ценам до промокода (subtotal) за требуемое число номеров `ceil(guests / capacity)` (минимум 1; без `guests` — 1): `round(Σ цен ночей × required_rooms, 2)`, где ночь берёт сезонную цену при попадании в период, иначе базовую. Без дат — `null` |
+| `base_total_price` | number | **да** | При заданных датах — базовая стоимость без сезонных надбавок за то же число номеров: `round(price_per_night × nights × required_rooms, 2)`. Без дат — `null` |
+| `average_price_per_night` | number | **да** | При заданных датах — средняя цена за ночь до скидки по сезонным ценам: `round(total_price / (nights × required_rooms), 2)`. Без дат — `null` |
+| `has_seasonal_prices` | boolean | нет | При заданных датах — `true`, если у категории есть сезонная цена, пересекающая `[check_in, check_out)` (`start_date < check_out AND end_date > check_in`); без дат — `true`, если у категории вообще есть сезонные цены |
 
 ### 4.10. `HotelDetail`
 
@@ -246,7 +270,7 @@ interface Paginated<T> {
 | `amenities` | `Amenity[]` | нет | Удобства отеля, сортировка `code ASC` |
 | `room_types` | `RoomTypeOut[]` | нет | Активные категории номеров (`deleted_at IS NULL`), сортировка `price_per_night ASC, id ASC` |
 
-Полный набор полей `HotelDetail`: `id, name, city, country, address, stars, rating, reviews_count, min_price, primary_photo, amenity_codes, is_favorite, available, description, photos, amenities, room_types`.
+Полный набор полей `HotelDetail`: `id, name, city, country, address, stars, rating, reviews_count, min_price, primary_photo, amenity_codes, is_favorite, available, description, photos, amenities, room_types`. `min_price` при датах = минимум `average_price_per_night` среди доступных подходящих категорий (если таких нет — базовая минимальная цена среди активных категорий); без дат — базовая минимальная цена.
 
 ### 4.11. `Review`
 
@@ -273,12 +297,19 @@ interface Paginated<T> {
 | `nights` | int | нет | Число ночей = `(check_out - check_in).days` |
 | `guests` | int | нет | Гостей |
 | `rooms_count` | int | нет | Номеров |
-| `price_per_night` | number | нет | Цена за номер за ночь на момент брони (2 знака) |
-| `total_price` | number | нет | `price_per_night × nights × rooms_count` (2 знака) |
+| `price_per_night` | number | нет | Средняя цена за ночь до скидки на момент брони (2 знака): `round(subtotal / (nights × rooms_count), 2)`. Для старых броней (созданных до миграции 0002) сохраняется прежнее значение |
+| `base_subtotal` | number | нет | Базовая стоимость без сезонных надбавок и скидки: `round(base_price × nights × rooms_count, 2)` (для старых броней = `total_price`) |
+| `subtotal` | number | нет | Стоимость по сезонным ценам до промокода: `round(Σ цен ночей × rooms_count, 2)` (для старых = `total_price`) |
+| `discount_amount` | number | нет | Сумма скидки по промокоду (0 без промокода; для старых = 0) |
+| `total_price` | number | нет | Итоговая стоимость `max(0, subtotal - discount_amount)` (2 знака); неизменна после создания брони. Для старых броней = первоначальная стоимость |
+| `promo_code` | string | **да** | Снимок применённого кода промокода в UPPER или `null` |
+| `daily_prices` | `DailyPrice[]` | нет | Снимок цен по дням, длина `nights`, сортировка `date ASC`. Для старых броней без снимка синтезируется: `base_price = price_per_night`, `price_per_night = price_per_night`, `seasonal_price_id = null`, `seasonal_label = null` |
 | `created_at` | datetime | нет | Создана (ISO UTC) |
 | `cancelled_at` | datetime | **да** | Отменена (ISO UTC) или `null` |
 | `review_id` | int | **да** | ID отзыва или `null` |
 | `can_review` | boolean | нет | `true` только если `status == "confirmed"` И `check_out <= сегодня (UTC)` И `review_id == null` |
+
+`total_price`, `base_subtotal`, `subtotal`, `discount_amount`, `price_per_night` и `daily_prices` — снимок расчёта на момент создания брони; изменение/удаление сезонных цен или промокодов не меняет существующую бронь (у брони остаётся `promo_code`, даже если сам промокод удалён).
 
 ### 4.13. `OwnerBooking`
 
@@ -328,8 +359,11 @@ interface Paginated<T> {
 | `period_days` | int | `30`, `90` или `365` |
 | `from_date` | date | Начало периода: `сегодня - (period_days - 1)` |
 | `to_date` | date | Конец периода: `сегодня` |
-| `total_revenue` | number | Сумма `total_price` подтверждённых броней, созданных в периоде |
-| `revenue_this_month` | number | Сумма `total_price` подтверждённых броней, созданных с 1-го числа текущего месяца по сегодня включительно |
+| `total_revenue` | number | Сумма итогового `total_price` подтверждённых броней, созданных в периоде (уже с сезонными ценами и скидкой) |
+| `gross_revenue` | number | Сумма `subtotal` (стоимость по сезонным ценам до промокода) подтверждённых броней, созданных в периоде |
+| `discounts_total` | number | Сумма `discount_amount` подтверждённых броней, созданных в периоде (`0.0` без скидок) |
+| `bookings_with_promo_count` | int | Число подтверждённых броней, созданных в периоде, с `promo_code != null` |
+| `revenue_this_month` | number | Сумма итогового `total_price` подтверждённых броней, созданных с 1-го числа текущего месяца по сегодня включительно |
 | `bookings_count` | int | Все брони (любой статус), созданные в периоде |
 | `active_bookings_count` | int | Подтверждённые брони с `check_out > сегодня` (не ограничено периодом) |
 | `cancelled_bookings_count` | int | Отменённые брони, созданные в периоде |
@@ -337,10 +371,105 @@ interface Paginated<T> {
 | `average_rating` | number | Среднее арифметическое оценок всех отзывов по отелям владельца (1 знак); если отзывов нет — среднее положительных (`> 0`) значений `hotels.rating` по отелям владельца; `0.0` если отелей/отзывов нет |
 | `hotels_count` | int | Число отелей владельца |
 | `rooms_count` | int | Сумма `total_units` активных категорий номеров всех отелей владельца |
-| `revenue_by_day` | `[{ date: string, revenue: number }]` | Каждый день периода `[from_date..to_date]` по возрастанию даты; дни без выручки — `0.0` |
+| `revenue_by_day` | `[{ date: string, revenue: number }]` | Каждый день периода `[from_date..to_date]` по возрастанию даты; `revenue` — сумма итогового `total_price` подтверждённых броней этого дня; дни без выручки — `0.0` |
 | `bookings_by_status` | `[{ status: "confirmed"\|"cancelled", count: int }]` | Всегда 2 элемента: `confirmed`, затем `cancelled` (брони, созданные в периоде) |
-| `occupancy_by_hotel` | `[{ hotel_id, hotel_name, occupancy_rate, revenue, bookings_count }]` | По каждому отелю владельца, сортировка `hotel_id ASC`; `occupancy_rate` — загрузка отеля по той же формуле; `revenue` — подтверждённые, созданные в периоде; `bookings_count` — все брони отеля, созданные в периоде |
-| `top_rooms` | `[{ room_id, room_name, hotel_name, bookings_count, revenue }]` | Топ-5 категорий по подтверждённым броням, созданным в периоде: `revenue` = сумма `total_price`, `bookings_count` = число броней; сортировка `revenue DESC, bookings_count DESC, room_id ASC`; только категории с `bookings_count > 0` |
+| `occupancy_by_hotel` | `[{ hotel_id, hotel_name, occupancy_rate, revenue, bookings_count }]` | По каждому отелю владельца, сортировка `hotel_id ASC`; `occupancy_rate` — загрузка отеля по той же формуле; `revenue` — сумма итогового `total_price` подтверждённых броней отеля, созданных в периоде; `bookings_count` — все брони отеля, созданные в периоде |
+| `top_rooms` | `[{ room_id, room_name, hotel_name, bookings_count, revenue }]` | Топ-5 категорий по подтверждённым броням, созданным в периоде: `revenue` = сумма итогового `total_price`, `bookings_count` = число броней; сортировка `revenue DESC, bookings_count DESC, room_id ASC`; только категории с `bookings_count > 0` |
+
+`gross_revenue`, `discounts_total`, `bookings_with_promo_count` считаются только по подтверждённым броням, созданным в периоде (отменённые не учитываются). Все метрики выручки (`total_revenue`, `revenue_this_month`, `revenue_by_day`, `occupancy_by_hotel.revenue`, `top_rooms.revenue`) используют итоговый `total_price` (с сезонными ценами и скидкой).
+
+### 4.17. `SeasonalPrice`
+
+| Поле | Тип | Nullable | Описание |
+|---|---|---|---|
+| `id` | int | нет | ID сезонной цены |
+| `room_type_id` | int | нет | ID категории номера |
+| `start_date` | date | нет | Начало периода `YYYY-MM-DD` (включительно) |
+| `end_date` | date | нет | Конец периода `YYYY-MM-DD` (exclusive); `start_date < end_date` |
+| `price_per_night` | number | нет | Сезонная цена за ночь, ₽ (`0..1 000 000`, 2 знака) |
+| `label` | string | **да** | Подпись периода (после trim; пустая → `null`) или `null` |
+| `created_at` | datetime | нет | Создана (ISO UTC) |
+| `updated_at` | datetime | нет | Изменена (ISO UTC) |
+
+### 4.18. Запросы сезонных цен
+
+**`SeasonalPriceCreateRequest`:**
+
+| Поле | Тип | Обязательно | Ограничения |
+|---|---|---|---|
+| `start_date` | date | да | `YYYY-MM-DD`; `>= сегодня UTC`; `< end_date` |
+| `end_date` | date | да | `YYYY-MM-DD`; exclusive; `> start_date` |
+| `price_per_night` | number | да | `>= 0 && <= 1 000 000`, 2 знака |
+| `label` | string \| null | нет | ≤120 после trim; пустая строка → `null`; по умолчанию `null` |
+
+**`SeasonalPriceUpdateRequest`:** частичное обновление тех же полей (все необязательные). Переданные поля заменяются; `label: null` или пустая строка очищает подпись. `null` в `start_date`/`end_date`/`price_per_night` трактуется как отсутствие поля. После применения изменений должны выполняться `start_date < end_date` и отсутствие пересечений с другими периодами категории; проверка `start_date >= сегодня UTC` выполняется только если `start_date` передан и его значение изменилось.
+
+### 4.19. `PromoCode`
+
+| Поле | Тип | Nullable | Описание |
+|---|---|---|---|
+| `id` | int | нет | ID промокода |
+| `hotel_id` | int | нет | ID отеля |
+| `code` | string | нет | Код в UPPER (`^[A-Z0-9_-]{3,32}$`), глобально уникальный |
+| `discount_type` | `PromoDiscountType` | нет | `percent` или `fixed` |
+| `discount_value` | number | нет | Значение скидки (2 знака): для `percent` `(0, 100]`, для `fixed` `(0, 1 000 000]` |
+| `valid_from` | date | нет | Начало действия `YYYY-MM-DD` (включительно, UTC-дата применения) |
+| `valid_until` | date | нет | Конец действия `YYYY-MM-DD` (включительно, UTC-дата применения); `valid_from <= valid_until` |
+| `max_uses` | int | **да** | Общий лимит использований (`>= 1`) или `null` — без лимита |
+| `used_count` | int | нет | Число подтверждённых броней с этим промокодом (`>= 0`); только чтение, через API не изменяется |
+| `is_active` | boolean | нет | Активен ли промокод (по умолчанию `true`) |
+| `created_at` | datetime | нет | Создан (ISO UTC) |
+| `updated_at` | datetime | нет | Изменён (ISO UTC) |
+
+### 4.20. Запросы промокодов
+
+**`PromoCodeCreateRequest`:**
+
+| Поле | Тип | Обязательно | Ограничения |
+|---|---|---|---|
+| `code` | string | да | После `trim` + `upper` должен соответствовать `^[A-Z0-9_-]{3,32}$`; иначе `422` `Код должен содержать 3–32 символа: латиница A-Z, цифры, дефис или подчёркивание`; дубль (`code` уникален глобально среди всех отелей) → `409` `Промокод с таким кодом уже существует` |
+| `discount_type` | `PromoDiscountType` | да | `percent` или `fixed` |
+| `discount_value` | number | да | `> 0`; для `percent` `<= 100`, иначе `422` `Скидка в процентах должна быть больше 0 и не превышать 100`; для `fixed` `<= 1 000 000`, иначе `422` `Фиксированная скидка должна быть больше 0 и не превышать 1 000 000`; 2 знака |
+| `valid_from` | date | да | `YYYY-MM-DD` |
+| `valid_until` | date | да | `YYYY-MM-DD`; `valid_from <= valid_until`, иначе `422` `Дата начала действия не может быть позже даты окончания` |
+| `max_uses` | int \| null | нет | `>= 1` или `null` (без лимита); по умолчанию `null` |
+| `is_active` | boolean | нет | По умолчанию `true` |
+
+**`PromoCodeUpdateRequest`:** частичное обновление полей `code`, `discount_type`, `discount_value`, `valid_from`, `valid_until`, `max_uses`, `is_active` (все необязательные, с теми же ограничениями и нормализацией). `null` в скалярных полях, кроме `max_uses`, трактуется как отсутствие поля; `max_uses: null` снимает лимит. Поля `used_count` в схеме нет — передача игнорируется, изменить `used_count` через API нельзя. Нельзя установить `max_uses < used_count` → `409` `Лимит использований не может быть меньше уже использованного количества`. Проверки `discount_value`/дат выполняются для итоговых значений после применения изменений. Смена `code` на уже занятый (другим промокодом) → `409` `Промокод с таким кодом уже существует`.
+
+### 4.21. `DailyPrice`
+
+| Поле | Тип | Nullable | Описание |
+|---|---|---|---|
+| `date` | date | нет | Ночь диапазона `YYYY-MM-DD` |
+| `base_price` | number | нет | Базовая цена категории за ночь (`room_types.price_per_night`), 2 знака |
+| `price_per_night` | number | нет | Применённая цена за ночь: сезонная или базовая, 2 знака |
+| `seasonal_price_id` | int | **да** | ID применённого сезонного периода или `null` |
+| `seasonal_label` | string | **да** | Подпись применённого сезонного периода или `null` |
+
+`daily_prices` в бронях — всегда массив длины `nights`, по одной записи на ночь `[check_in, check_out)`, сортировка `date ASC`. Для старых броней без снимка backend синтезирует записи: `base_price = price_per_night`, `price_per_night = price_per_night`, `seasonal_price_id = null`, `seasonal_label = null`.
+
+### 4.22. `PriceQuote`
+
+Ответ публичного расчёта `GET /rooms/{room_type_id}/price-quote`:
+
+| Поле | Тип | Nullable | Описание |
+|---|---|---|---|
+| `room_type_id` | int | нет | ID категории |
+| `check_in` | date | нет | Заезд `YYYY-MM-DD` |
+| `check_out` | date | нет | Выезд `YYYY-MM-DD` (exclusive) |
+| `nights` | int | нет | Число ночей `(check_out - check_in).days` |
+| `rooms_count` | int | нет | Число номеров |
+| `base_price_per_night` | number | нет | Базовая цена категории за ночь (2 знака) |
+| `daily_prices` | `DailyPrice[]` | нет | Детализация по ночам, сортировка `date ASC` |
+| `base_subtotal` | number | нет | `round(base_price_per_night × nights × rooms_count, 2)` |
+| `subtotal` | number | нет | `round(Σ применённых цен ночей × rooms_count, 2)` (окончание каждой ночи и сумма — до 2 знаков) |
+| `seasonal_adjustment` | number | нет | `subtotal - base_subtotal` (может быть отрицательной, если сезонные цены ниже базовых) |
+| `promo` | `{ code, discount_type, discount_value, discount_amount } \| null` | **да** | Применённый промокод или `null`; `discount_amount` — рассчитанная скидка |
+| `discount_amount` | number | нет | Итоговая скидка (`0`, если промокод не применён; равна `promo.discount_amount`) |
+| `total_price` | number | нет | `max(0, subtotal - discount_amount)` |
+
+`promo.discount_amount`: для `percent` — `round(subtotal × discount_value / 100, 2)`; для `fixed` — `min(round(discount_value, 2), subtotal)`. `PriceQuote` не проверяет доступность номеров и не увеличивает `used_count`; при переданном `promo_code` он проходит те же проверки существования/отеля/активности/сроков/лимита, что и в `POST /bookings`.
 
 ## 5. Эндпоинты
 
@@ -506,8 +635,8 @@ interface Paginated<T> {
 | `check_in` | date (`YYYY-MM-DD`) | — | Только вместе с `check_out`; `check_in < check_out` |
 | `check_out` | date (`YYYY-MM-DD`) | — | Только вместе с `check_in`; exclusive |
 | `guests` | int | `1` (при датах) | ≥1; влияет только при заданных датах (иначе игнорируется): категория подходит, если `available_units >= ceil(guests / capacity)` |
-| `min_price` | number | — | ≥0; фильтр по итоговому `min_price` отеля |
-| `max_price` | number | — | ≥0; `min_price <= max_price` иначе 400 |
+| `min_price` | number | — | ≥0; фильтр по итоговому `min_price` отеля (с датами — по сезонному `average_price_per_night` подходящих категорий, см. §4.8) |
+| `max_price` | number | — | ≥0; `min_price <= max_price` иначе 400; фильтр по тому же итоговому `min_price` |
 | `min_rating` | number | — | 0..10; фильтр по итоговому рейтингу отеля (среднее отзывов) `>= min_rating` |
 | `amenities` | string[] (повторяющийся параметр) | — | `?amenities=wifi&amenities=pool`; логика **AND**: отель должен иметь все указанные коды; неизвестный код → пустой результат |
 | `sort` | `HotelSort` | `popular` | `popular` и `rating_desc` — `rating DESC, reviews_count DESC, id ASC`; `price_asc` / `price_desc` — по итоговому `min_price`, затем `rating DESC, id ASC` |
@@ -517,9 +646,9 @@ interface Paginated<T> {
 **Семантика дат и `available`:**
 
 - Если `check_in`/`check_out` **не заданы**: возвращаются все отели, подходящие под остальные фильтры; `available=true`; `min_price` — минимальная базовая цена среди активных категорий; `guests` игнорируется.
-- Если даты **заданы**: для каждой категории считается `available_units` на `[check_in, check_out)` (формулы в §6.1). Категория подходит отелю, если `deleted_at IS NULL` и `available_units >= ceil(guests / capacity)` (минимум 1 номер). Отель считается доступным (`available=true`), если есть хотя бы одна подходящая категория; недоступные отели **не исключаются** из выдачи — они возвращаются с `available=false`. Для доступного отеля `min_price` — минимальная `price_per_night` среди подходящих категорий; для недоступного — базовая минимальная цена среди активных категорий.
-- `min_price`/`max_price` применяются к уже вычисленному итоговому `min_price` отеля.
-- Сортировка и пагинация применяются после всех фильтров; `total` — число отелей после фильтров.
+- Если даты **заданы**: для каждой категории считается `available_units` на `[check_in, check_out)` (формулы в §6.1), а также `total_price`/`average_price_per_night` по сезонным ценам за `required_rooms = ceil(guests / capacity)` (минимум 1; см. §4.9). Категория подходит отелю, если `deleted_at IS NULL` и `available_units >= required_rooms`. Отель считается доступным (`available=true`), если есть хотя бы одна подходящая категория; недоступные отели **не исключаются** из выдачи — они возвращаются с `available=false`. Для доступного отеля `min_price` — минимальное `average_price_per_night` среди подходящих категорий; для недоступного — базовая минимальная цена среди активных категорий.
+- `min_price`/`max_price` применяются к уже вычисленному итоговому `min_price` отеля (с учётом сезонных цен при датах).
+- Сортировка `price_asc`/`price_desc` использует этот же итоговый `min_price`; пагинация применяется после всех фильтров; `total` — число отелей после фильтров.
 
 **Ответы:**
 - `200` `Paginated<HotelSummary>`
@@ -593,10 +722,12 @@ GET /api/v1/hotels?city=Москва&check_in=2026-12-28&check_out=2026-12-31&gu
 | `guests` | int | `1` (при датах) | ≥1; учитывается в `available` и `min_price` |
 
 **Семантика:**
-- Возвращаются все активные категории (`deleted_at IS NULL`) независимо от доступности; `available_units` считается по датам (без дат = `total_units`); `total_price = price_per_night × nights × ceil(guests / capacity)` (минимум 1 номер; без `guests` — 1) при датах, иначе `null`.
+- Возвращаются все активные категории (`deleted_at IS NULL`) независимо от доступности; `available_units` считается по датам (без дат = `total_units`).
+- При датах для каждой категории: `required_rooms = ceil(guests / capacity)` (минимум 1; без `guests` — 1), `total_price` — сезонный subtotal за `required_rooms` номеров (сумма цен ночей с округлением каждой ночи до 2 знаков, умноженная на `required_rooms`, затем округление до 2 знаков), `base_total_price = round(price_per_night × nights × required_rooms, 2)`, `average_price_per_night = round(total_price / (nights × required_rooms), 2)`, `has_seasonal_prices` — пересекает ли хотя бы один сезонный период `[check_in, check_out)`; без дат `total_price = base_total_price = average_price_per_night = null`, а `has_seasonal_prices` показывает наличие любых сезонных цен у категории.
 - `available=true`, если без дат; с датами — если есть категория с `available_units >= ceil(guests / capacity)`.
-- `min_price` при датах: минимум `price_per_night` среди категорий, у которых `available_units >= ceil(guests / capacity)`; если таких нет — базовая минимальная цена среди активных категорий.
+- `min_price` при датах: минимум `average_price_per_night` среди категорий, у которых `available_units >= ceil(guests / capacity)`; если таких нет — базовая минимальная цена среди активных категорий. Без дат — базовая минимальная цена среди активных категорий.
 - `is_favorite` — по текущему пользователю (аноним → `false`).
+- `room_types` сортируются по базовой `price_per_night ASC, id ASC` (как и раньше).
 
 **Ответы:**
 - `200` `HotelDetail`
@@ -660,9 +791,93 @@ GET /api/v1/hotels?city=Москва&check_in=2026-12-28&check_out=2026-12-31&gu
       "total_units": 8,
       "amenities": ["air_conditioning", "wifi"],
       "available_units": 8,
-      "total_price": 37500.0
+      "total_price": 37500.0,
+      "base_total_price": 37500.0,
+      "average_price_per_night": 12500.0,
+      "has_seasonal_prices": false
     }
   ]
+}
+```
+
+#### `GET /api/v1/rooms/{room_type_id}/price-quote`
+
+Публичный (без авторизации; Bearer не требуется и не влияет). Предварительный расчёт цены категории по сезонным ценам и промокоду **без проверки доступности** и **без увеличения `used_count`**.
+
+**Path:** `room_type_id` (int) — активная категория (`deleted_at IS NULL`).
+
+**Query-параметры:**
+
+| Параметр | Тип | Обязательно | По умолчанию | Ограничения / описание |
+|---|---|---|---|---|
+| `check_in` | date | да | — | `YYYY-MM-DD`; `>= сегодня UTC`; `< check_out` |
+| `check_out` | date | да | — | `YYYY-MM-DD`; exclusive; `> check_in` |
+| `rooms_count` | int | нет | `1` | ≥1 |
+| `promo_code` | string | нет | — | После `trim` + `upper`; пустая строка игнорируется; ≤32 символа |
+
+**Семантика расчёта:**
+- Для каждой ночи `d` из `[check_in, check_out)` цена = цена сезонного периода категории, если `start_date <= d < end_date`, иначе `room_types.price_per_night`; цена ночи округляется до 2 знаков (`ROUND_HALF_UP`).
+- `subtotal = round(Σ цен ночей × rooms_count, 2)`; `base_subtotal = round(base_price_per_night × nights × rooms_count, 2)`; `seasonal_adjustment = subtotal - base_subtotal`.
+- Промокод (если передан) проверяется в порядке: найден по коду (`404`) → совпадает отель с отелем категории (`400`) → `is_active` (`400`) → `valid_from <= сегодня UTC <= valid_until` (`400`) → `max_uses IS NULL OR used_count < max_uses` (`409`). `used_count` не изменяется.
+- Скидка: `percent` → `round(subtotal × discount_value / 100, 2)`; `fixed` → `min(round(discount_value, 2), subtotal)`; `discount_amount` = скидка (`0` без промокода); `total_price = max(0, subtotal - discount_amount)`.
+
+**Ответы:**
+- `200` `PriceQuote`
+- `400` `Дата заезда не может быть в прошлом`; `Промокод не действует для этого отеля`; `Промокод неактивен`; `Промокод ещё не действует`; `Срок действия промокода истёк`
+- `404` `Категория номера не найдена`; `Промокод не найден`
+- `409` `Лимит использований промокода исчерпан`
+- `422` `Дата заезда должна быть раньше даты выезда` (`detail` — строка); невалидные типы/диапазоны/формат даты, `promo_code` длиннее 32 (`detail` — список)
+
+**Пример запроса:**
+
+```
+GET /api/v1/rooms/3/price-quote?check_in=2027-12-27&check_out=2027-12-30&rooms_count=1&promo_code=newyear10
+```
+
+**Пример ответа `200`** (H1 / Люкс, сезонный период «Новогодние праздники», `NEWYEAR10`):
+
+```json
+{
+  "room_type_id": 3,
+  "check_in": "2027-12-27",
+  "check_out": "2027-12-30",
+  "nights": 3,
+  "rooms_count": 1,
+  "base_price_per_night": 24000.0,
+  "daily_prices": [
+    {
+      "date": "2027-12-27",
+      "base_price": 24000.0,
+      "price_per_night": 29000.0,
+      "seasonal_price_id": 1,
+      "seasonal_label": "Новогодние праздники"
+    },
+    {
+      "date": "2027-12-28",
+      "base_price": 24000.0,
+      "price_per_night": 29000.0,
+      "seasonal_price_id": 1,
+      "seasonal_label": "Новогодние праздники"
+    },
+    {
+      "date": "2027-12-29",
+      "base_price": 24000.0,
+      "price_per_night": 29000.0,
+      "seasonal_price_id": 1,
+      "seasonal_label": "Новогодние праздники"
+    }
+  ],
+  "base_subtotal": 72000.0,
+  "subtotal": 87000.0,
+  "seasonal_adjustment": 15000.0,
+  "promo": {
+    "code": "NEWYEAR10",
+    "discount_type": "percent",
+    "discount_value": 10.0,
+    "discount_amount": 8700.0
+  },
+  "discount_amount": 8700.0,
+  "total_price": 78300.0
 }
 ```
 
@@ -757,28 +972,30 @@ GET /api/v1/hotels?city=Москва&check_in=2026-12-28&check_out=2026-12-31&gu
 | `check_out` | date | да | `YYYY-MM-DD`; exclusive |
 | `guests` | int | да | ≥1; `guests <= capacity × rooms_count` |
 | `rooms_count` | int | нет | ≥1; по умолчанию `1` |
+| `promo_code` | string \| null | нет | Необязательный промокод; после `trim` + `upper`, пустая строка → `null`; ≤32 символа. Неизвестный/невалидный код ищется как есть и даёт `404` `Промокод не найден` |
 
-**Транзакционная логика:** `SELECT ... FOR UPDATE` по `room_types` → расчёт доступности на `[check_in, check_out)` (пик занятости с учётом подтверждённых броней и блокировок) → при нехватке `rooms_count` номеров 409 → проверка вместимости `guests <= capacity × rooms_count` (иначе 400) → вставка брони → commit. Подробно в `ARCHITECTURE.md` §7.
+**Транзакционная логика:** `SELECT ... FOR UPDATE` по `room_types` → расчёт доступности на `[check_in, check_out)` (пик занятости с учётом подтверждённых броней и блокировок) → при нехватке `rooms_count` номеров 409 → проверка вместимости `guests <= capacity × rooms_count` (иначе 400) → если передан `promo_code`: `SELECT ... FROM promo_codes WHERE code = :code FOR UPDATE` и проверки промокода в порядке: найден (404) → отель совпадает (400) → `is_active` (400) → `valid_from <= сегодня UTC <= valid_until` (400) → `max_uses IS NULL OR used_count < max_uses` (409) → при успехе `used_count = used_count + 1` в той же транзакции → расчёт цены и вставка брони → commit. Любая ошибка промокода откатывает транзакцию и не создаёт бронь. Подробно в `ARCHITECTURE.md` §7.
 
-**Расчёт цены:** `nights = (check_out - check_in).days`; `price_per_night` = текущая цена категории; `total_price = round(price_per_night × nights × rooms_count, 2)`.
+**Расчёт цены:** `nights = (check_out - check_in).days`; для каждой ночи `d` из `[check_in, check_out)` цена = сезонная цена категории, если `start_date <= d < end_date` (периоды одной категории не пересекаются), иначе `room_types.price_per_night`; цена ночи округляется до 2 знаков (`ROUND_HALF_UP`). `subtotal = round(Σ цен ночей × rooms_count, 2)`; `base_subtotal = round(base_price × nights × rooms_count, 2)`; `seasonal_adjustment = subtotal - base_subtotal`. Скидка: `percent` → `round(subtotal × discount_value / 100, 2)`; `fixed` → `min(round(discount_value, 2), subtotal)`; `discount_amount` = скидка (`0` без промокода); `total_price = max(0, subtotal - discount_amount)`. `price_per_night = round(subtotal / (nights × rooms_count), 2)` (средняя цена за ночь до скидки). В бронь сохраняются снимки `base_subtotal`, `subtotal`, `discount_amount`, `promo_code`, `daily_prices` (и `promo_code_id` в БД); изменение/удаление сезонных цен и промокодов не меняет бронь.
 
 **Ответы:**
 - `201` `Booking`
-- `400` `Дата заезда не может быть в прошлом`; `Слишком много гостей для выбранного количества номеров`
+- `400` `Дата заезда не может быть в прошлом`; `Слишком много гостей для выбранного количества номеров`; `Промокод не действует для этого отеля`; `Промокод неактивен`; `Промокод ещё не действует`; `Срок действия промокода истёк`
 - `401`
-- `404` `Категория номера не найдена` (нет категории или soft-deleted)
-- `409` `На выбранные даты нет свободных номеров этой категории`
-- `422` невалидные даты (`check_in >= check_out` — `detail` содержит `Дата заезда должна быть раньше даты выезда`), `guests < 1`, `rooms_count < 1`, неверные типы
+- `404` `Категория номера не найдена` (нет категории или soft-deleted); `Промокод не найден`
+- `409` `На выбранные даты нет свободных номеров этой категории`; `Лимит использований промокода исчерпан`
+- `422` невалидные даты (`check_in >= check_out` — `detail` содержит `Дата заезда должна быть раньше даты выезда`), `guests < 1`, `rooms_count < 1`, `promo_code` длиннее 32, неверные типы
 
 **Пример запроса:**
 
 ```json
 {
-  "room_type_id": 1,
-  "check_in": "2026-12-28",
-  "check_out": "2026-12-31",
-  "guests": 2,
-  "rooms_count": 1
+  "room_type_id": 3,
+  "check_in": "2027-12-27",
+  "check_out": "2027-12-30",
+  "guests": 3,
+  "rooms_count": 1,
+  "promo_code": " newyear10 "
 }
 ```
 
@@ -797,24 +1014,53 @@ GET /api/v1/hotels?city=Москва&check_in=2026-12-28&check_out=2026-12-31&gu
     "primary_photo": "https://images.unsplash.com/photo-1566073771259-6a8506099945?auto=format&fit=crop&w=1200&q=80"
   },
   "room_type": {
-    "id": 1,
-    "name": "Стандарт",
-    "capacity": 2,
-    "beds": "1 двуспальная кровать"
+    "id": 3,
+    "name": "Люкс",
+    "capacity": 3,
+    "beds": "1 кровать king-size и диван"
   },
-  "check_in": "2026-12-28",
-  "check_out": "2026-12-31",
+  "check_in": "2027-12-27",
+  "check_out": "2027-12-30",
   "nights": 3,
-  "guests": 2,
+  "guests": 3,
   "rooms_count": 1,
-  "price_per_night": 12500.0,
-  "total_price": 37500.0,
+  "price_per_night": 29000.0,
+  "base_subtotal": 72000.0,
+  "subtotal": 87000.0,
+  "discount_amount": 8700.0,
+  "total_price": 78300.0,
+  "promo_code": "NEWYEAR10",
+  "daily_prices": [
+    {
+      "date": "2027-12-27",
+      "base_price": 24000.0,
+      "price_per_night": 29000.0,
+      "seasonal_price_id": 1,
+      "seasonal_label": "Новогодние праздники"
+    },
+    {
+      "date": "2027-12-28",
+      "base_price": 24000.0,
+      "price_per_night": 29000.0,
+      "seasonal_price_id": 1,
+      "seasonal_label": "Новогодние праздники"
+    },
+    {
+      "date": "2027-12-29",
+      "base_price": 24000.0,
+      "price_per_night": 29000.0,
+      "seasonal_price_id": 1,
+      "seasonal_label": "Новогодние праздники"
+    }
+  ],
   "created_at": "2026-12-26T10:35:00Z",
   "cancelled_at": null,
   "review_id": null,
   "can_review": false
 }
 ```
+
+Без сезонных цен и промокода пример новых полей: `base_subtotal = subtotal = total_price`, `discount_amount = 0.0`, `promo_code = null`, `daily_prices` — по ночам с `base_price = price_per_night`, `price_per_night = price_per_night`, `seasonal_price_id = null`, `seasonal_label = null`.
 
 #### `GET /api/v1/bookings`
 
@@ -845,7 +1091,7 @@ GET /api/v1/hotels?city=Москва&check_in=2026-12-28&check_out=2026-12-31&gu
 Требует Bearer. Отменяет бронь. Доступно владельцу брони (гостю) или владельцу отеля этой брони. Отмена бесплатна и возможна для любой брони в статусе `confirmed` (включая завершённые). Повторный вызов для уже отменённой брони **идемпотентен** и возвращает `200` с тем же `cancelled_at`.
 
 **Ответы:**
-- `200` `Booking` (статус `cancelled`, `cancelled_at` заполнен, `can_review=false`)
+- `200` `Booking` (статус `cancelled`, `cancelled_at` заполнен, `can_review=false`; если у подтверждённой брони был промокод, `used_count` промокода в той же транзакции уменьшается на 1, не ниже 0; повторная отмена повторно не уменьшает)
 - `401`
 - `404` `Бронирование не найдено` (нет брони или нет прав: чужой гость/чужой владелец)
 - `422` невалидный `booking_id`
@@ -1087,6 +1333,154 @@ GET /api/v1/hotels?city=Москва&check_in=2026-12-28&check_out=2026-12-31&gu
 
 **Ответы:** `204` без тела; `401`, `403`, `404`.
 
+#### `GET /api/v1/owner/rooms/{room_type_id}/seasonal-prices`
+
+Список сезонных цен активной категории своего отеля. Сортировка `start_date ASC, id ASC`.
+
+**Ответы:**
+- `200` `SeasonalPrice[]`
+- `401`, `403`, `404` `Категория номера не найдена` (нет, soft-deleted или чужая), `422` невалидный `room_type_id`
+
+#### `POST /api/v1/owner/rooms/{room_type_id}/seasonal-prices`
+
+Создаёт сезонную цену категории. В транзакции блокируется строка `room_types` (`FOR UPDATE`), проверяется владение и пересечение с существующими периодами этой категории.
+
+**Body:** `SeasonalPriceCreateRequest` (см. §4.18).
+
+**Проверки и поведение:**
+- категория существует, активна и принадлежит владельцу → иначе `404` `Категория номера не найдена`;
+- `start_date < end_date` → иначе `422` (Pydantic-валидатор, `detail` — список с текстом `Дата начала должна быть раньше даты окончания`);
+- `start_date >= сегодня (UTC)` → иначе `400` `Дата начала не может быть в прошлом`;
+- пересечение с любым существующим периодом этой категории (`existing.start_date < new_end AND existing.end_date > new_start`) → `409` `Период сезонной цены пересекается с существующим`;
+- `label` обрезается по краям; пустая строка → `null`; иначе вставка и `commit`.
+
+**Ответы:**
+- `201` `SeasonalPrice`
+- `400` `Дата начала не может быть в прошлом`
+- `401`, `403`
+- `404` `Категория номера не найдена`
+- `409` `Период сезонной цены пересекается с существующим`
+- `422` невалидные даты/`price_per_night`/`label`
+
+**Пример ответа `201`:**
+
+```json
+{
+  "id": 6,
+  "room_type_id": 3,
+  "start_date": "2027-03-01",
+  "end_date": "2027-03-10",
+  "price_per_night": 26000.0,
+  "label": "Весенние каникулы",
+  "created_at": "2026-12-26T12:30:00Z",
+  "updated_at": "2026-12-26T12:30:00Z"
+}
+```
+
+#### `PATCH /api/v1/owner/seasonal-prices/{seasonal_price_id}`
+
+Частичное обновление своей сезонной цены. **Body:** `SeasonalPriceUpdateRequest` (§4.18); пустое тело `{}` допустимо. В транзакции блокируются строка `room_types` категории этой сезонной цены (`FOR UPDATE`) и сама запись.
+
+**Проверки и поведение:**
+- сезонная цена не найдена или её категория чужая/удалена → `404` `Сезонная цена не найдена`;
+- если `start_date` передан и его значение изменилось на дату в прошлом (`< сегодня UTC`) → `400` `Дата начала не может быть в прошлом`; если `start_date` не передан (или передан без изменения) — проверка прошлого не выполняется;
+- итоговый диапазон после применения изменений должен удовлетворять `start_date < end_date` → иначе `422` `Дата начала должна быть раньше даты окончания` (`detail` — строка);
+- пересечение итогового диапазона с другим периодом той же категории (исключая себя) → `409` `Период сезонной цены пересекается с существующим`;
+- `label` обрезается; пустая строка или `null` очищают подпись; иначе обновление и `commit`.
+
+**Ответы:**
+- `200` `SeasonalPrice`
+- `400` `Дата начала не может быть в прошлом`
+- `401`, `403`
+- `404` `Сезонная цена не найдена`
+- `409` `Период сезонной цены пересекается с существующим`
+- `422` невалидные поля/итоговый диапазон
+
+#### `DELETE /api/v1/owner/seasonal-prices/{seasonal_price_id}`
+
+Физически удаляет свою сезонную цену в транзакции с блокировкой строки `room_types` категории (`FOR UPDATE`) и проверкой владения. Существующие брони сохраняют снимок цены (`daily_prices`), изменение справочника их не меняет.
+
+**Ответы:**
+- `204` без тела
+- `401`, `403`
+- `404` `Сезонная цена не найдена` (нет, чужая или её категория удалена)
+
+#### `GET /api/v1/owner/hotels/{hotel_id}/promos`
+
+Список промокодов своего отеля (включая неактивные и истёкшие). Сортировка `created_at DESC, id DESC`. Без пагинации.
+
+**Ответы:**
+- `200` `PromoCode[]`
+- `401`, `403`, `404` `Отель не найден` (нет или чужой), `422` невалидный `hotel_id`
+
+#### `POST /api/v1/owner/hotels/{hotel_id}/promos`
+
+Создаёт промокод отеля. `code` нормализуется `trim` + `upper`; хранится и возвращается в UPPER.
+
+**Body:** `PromoCodeCreateRequest` (см. §4.20).
+
+**Проверки и поведение:**
+- отель существует и принадлежит владельцу → иначе `404` `Отель не найден`;
+- `code` после нормализации соответствует `^[A-Z0-9_-]{3,32}$` → иначе `422` `Код должен содержать 3–32 символа: латиница A-Z, цифры, дефис или подчёркивание`;
+- `code` уникален глобально среди всех промокодов → иначе `409` `Промокод с таким кодом уже существует`;
+- `discount_type=percent`: `0 < discount_value <= 100` → иначе `422` `Скидка в процентах должна быть больше 0 и не превышать 100`;
+- `discount_type=fixed`: `0 < discount_value <= 1 000 000` → иначе `422` `Фиксированная скидка должна быть больше 0 и не превышать 1 000 000`;
+- `valid_from <= valid_until` → иначе `422` `Дата начала действия не может быть позже даты окончания`;
+- `max_uses` — `null` или `>= 1`; `used_count` создаётся равным `0`; `is_active` по умолчанию `true`; вставка и `commit`.
+
+**Ответы:**
+- `201` `PromoCode`
+- `401`, `403`
+- `404` `Отель не найден`
+- `409` `Промокод с таким кодом уже существует`
+- `422` сообщения валидации промокода выше, невалидные типы/диапазоны
+
+**Пример ответа `201`:**
+
+```json
+{
+  "id": 4,
+  "hotel_id": 2,
+  "code": "AUTUMN15",
+  "discount_type": "percent",
+  "discount_value": 15.0,
+  "valid_from": "2027-09-01",
+  "valid_until": "2027-11-30",
+  "max_uses": 100,
+  "used_count": 0,
+  "is_active": true,
+  "created_at": "2026-12-26T12:40:00Z",
+  "updated_at": "2026-12-26T12:40:00Z"
+}
+```
+
+#### `PATCH /api/v1/owner/promos/{promo_id}`
+
+Частичное обновление своего промокода. **Body:** `PromoCodeUpdateRequest` (§4.20); пустое тело `{}` допустимо. Изменение и удаление промокода не меняют снимки в существующих бронях.
+
+**Проверки и поведение:**
+- промокод не найден или принадлежит чужому отелю → `404` `Промокод не найден`;
+- к полям применяются нормализация и ограничения из §4.20; проверки `discount_value` и дат выполняются для итоговых значений после применения изменений (те же `422`-сообщения);
+- смена `code` на уже занятый другим промокодом → `409` `Промокод с таким кодом уже существует`;
+- если итоговый `max_uses` не `null` и меньше текущего `used_count` → `409` `Лимит использований не может быть меньше уже использованного количества`;
+- `used_count` не редактируется (поля нет в схеме); `hotel_id` менять нельзя; `max_uses: null` снимает лимит; обновление и `commit`.
+
+**Ответы:**
+- `200` `PromoCode`
+- `401`, `403`
+- `404` `Промокод не найден`
+- `409` `Промокод с таким кодом уже существует`; `Лимит использований не может быть меньше уже использованного количества`
+- `422` сообщения валидации промокода, невалидные типы/диапазоны
+
+#### `DELETE /api/v1/owner/promos/{promo_id}`
+
+Физически удаляет свой промокод. У существующих броней остаются снимки `promo_code`, `discount_amount`, `subtotal`, `total_price`; в БД `bookings.promo_code_id` обнуляется (`ON DELETE SET NULL`).
+
+**Ответы:**
+- `204` без тела
+- `401`, `403`
+- `404` `Промокод не найден`
+
 #### `GET /api/v1/owner/bookings`
 
 Брони отелей владельца, пагинация. Сортировка `created_at DESC, id DESC`.
@@ -1138,13 +1532,42 @@ GET /api/v1/hotels?city=Москва&check_in=2026-12-28&check_out=2026-12-31&gu
   "guests": 2,
   "rooms_count": 1,
   "price_per_night": 12500.0,
+  "base_subtotal": 37500.0,
+  "subtotal": 37500.0,
+  "discount_amount": 0.0,
   "total_price": 37500.0,
+  "promo_code": null,
+  "daily_prices": [
+    {
+      "date": "2026-12-28",
+      "base_price": 12500.0,
+      "price_per_night": 12500.0,
+      "seasonal_price_id": null,
+      "seasonal_label": null
+    },
+    {
+      "date": "2026-12-29",
+      "base_price": 12500.0,
+      "price_per_night": 12500.0,
+      "seasonal_price_id": null,
+      "seasonal_label": null
+    },
+    {
+      "date": "2026-12-30",
+      "base_price": 12500.0,
+      "price_per_night": 12500.0,
+      "seasonal_price_id": null,
+      "seasonal_label": null
+    }
+  ],
   "created_at": "2026-12-26T10:35:00Z",
   "cancelled_at": null,
   "review_id": null,
   "can_review": false
 }
 ```
+
+`OwnerBooking` содержит те же новые поля расчёта и снимки, что и `Booking` (§4.12).
 
 #### `PATCH /api/v1/owner/bookings/{booking_id}`
 
@@ -1156,7 +1579,7 @@ GET /api/v1/hotels?city=Москва&check_in=2026-12-28&check_out=2026-12-31&gu
 |---|---|---|---|
 | `status` | string | да | Единственное допустимое значение — `"cancelled"`; любое другое/отсутствие поля → `422` (значение проверяется схемой, но на поведение отмены не влияет) |
 
-**Поведение:** идемпотентное. Если бронь ещё `confirmed` → `status="cancelled"`, `cancelled_at=now()`; если уже `cancelled` → возвращается `200` с прежним `cancelled_at` (без `409`). Возвращается `OwnerBooking`.
+**Поведение:** идемпотентное. Если бронь ещё `confirmed` → `status="cancelled"`, `cancelled_at=now()`, и если у брони был промокод (`promo_code_id IS NOT NULL`), строка промокода блокируется `FOR UPDATE` и `used_count = GREATEST(used_count - 1, 0)`; если уже `cancelled` → возвращается `200` с прежним `cancelled_at` (без `409`, `used_count` повторно не уменьшается). Возвращается `OwnerBooking`.
 
 **Ответы:**
 - `200` `OwnerBooking`
@@ -1176,17 +1599,21 @@ GET /api/v1/hotels?city=Москва&check_in=2026-12-28&check_out=2026-12-31&gu
 **Формулы:**
 - `to_date = сегодня (UTC)`; `from_date = to_date - (period_days - 1)`; период `[from_date, to_date]` включительно.
 - «Созданные в периоде» = `bookings.created_at::date BETWEEN from_date AND to_date`.
-- `total_revenue` = `SUM(total_price)` броней `confirmed`, созданных в периоде.
+- `total_revenue` = `SUM(total_price)` броней `confirmed`, созданных в периоде (итоговый `total_price` уже включает сезонные цены и скидку промокода).
+- `gross_revenue` = `SUM(subtotal)` броней `confirmed`, созданных в периоде (стоимость по сезонным ценам до скидки).
+- `discounts_total` = `SUM(discount_amount)` броней `confirmed`, созданных в периоде (`0.0`, если скидок не было).
+- `bookings_with_promo_count` = число броней `confirmed`, созданных в периоде, у которых `promo_code IS NOT NULL` (снимок кода сохраняется даже после удаления промокода).
 - `revenue_this_month` = `SUM(total_price)` броней `confirmed`, созданных с первого дня текущего календарного месяца по `сегодня` включительно.
 - `bookings_count` = число всех броней, созданных в периоде; `cancelled_bookings_count` = из них `cancelled`.
 - `active_bookings_count` = число броней `confirmed` с `check_out > сегодня` (без ограничения периода).
 - `revenue_by_day` = по каждому дню `d` из `[from_date..to_date]`: `SUM(total_price)` подтверждённых броней с `created_at::date = d` (0.0 если нет), по возрастанию даты.
 - `bookings_by_status` = `[{status:"confirmed",count},{status:"cancelled",count}]` по броням, созданным в периоде (обе записи всегда присутствуют).
 - `occupancy_rate` = `ROUND( SUM_по_confirmed_броням(rooms_count × overlap_nights) / NULLIF(total_units_all × period_days, 0) × 100, 1 )`, где `overlap_nights = max(0, min(check_out, to_date + 1 день) - max(check_in, from_date))` в днях; `total_units_all` = сумма `total_units` активных категорий отелей владельца; если знаменатель 0 → `0.0`. Брони учитываются все подтверждённые (не только созданные в периоде), пересекающиеся с периодом.
-- `occupancy_by_hotel`: та же формула в разрезе каждого отеля (его активные категории и его подтверждённые брони); `revenue` — подтверждённые, созданные в периоде; `bookings_count` — все брони отеля, созданные в периоде; сортировка `hotel_id ASC`.
+- `occupancy_by_hotel`: та же формула в разрезе каждого отеля (его активные категории и его подтверждённые брони); `revenue` — сумма итогового `total_price` подтверждённых броней, созданных в периоде; `bookings_count` — все брони отеля, созданные в периоде; сортировка `hotel_id ASC`.
 - `average_rating` = среднее арифметическое `reviews.rating` по всем отзывам отелей владельца (1 знак); если отзывов нет — среднее положительных (`> 0`) значений `hotels.rating` по отелям владельца; `0.0` если отелей/отзывов нет.
 - `hotels_count` = число отелей владельца; `rooms_count` = сумма `total_units` активных категорий этих отелей.
-- `top_rooms`: группировка подтверждённых броней, созданных в периоде, по категории (`room_type_id`): `bookings_count` = число броней, `revenue` = `SUM(total_price)`, `room_name`/`hotel_name` — текущие названия; сортировка `revenue DESC, bookings_count DESC, room_id ASC`, лимит 5, только `bookings_count > 0`.
+- `top_rooms`: группировка подтверждённых броней, созданных в периоде, по категории (`room_type_id`): `bookings_count` = число броней, `revenue` = `SUM(total_price)` (итоговая стоимость с сезонными ценами и скидкой), `room_name`/`hotel_name` — текущие названия; сортировка `revenue DESC, bookings_count DESC, room_id ASC`, лимит 5, только `bookings_count > 0`.
+- `gross_revenue`, `discounts_total`, `bookings_with_promo_count` учитывают только подтверждённые брони, созданные в периоде; отменённые и подтверждённые вне периода не входят.
 - В разрезах `occupancy_rate`, `occupancy_by_hotel` и `top_rooms` учитываются только **активные** категории номеров (`deleted_at IS NULL`): их `total_units` идут в знаменатель загрузки, а брони soft-deleted категорий в эти разрезы не входят (при этом входят в `total_revenue`, `revenue_this_month`, `revenue_by_day`, `bookings_count`, `cancelled_bookings_count`, `bookings_by_status` и `occupancy_by_hotel.revenue/bookings_count`).
 
 **Ответы:**
@@ -1201,6 +1628,9 @@ GET /api/v1/hotels?city=Москва&check_in=2026-12-28&check_out=2026-12-31&gu
   "from_date": "2026-11-27",
   "to_date": "2026-12-26",
   "total_revenue": 486500.0,
+  "gross_revenue": 520300.0,
+  "discounts_total": 33800.0,
+  "bookings_with_promo_count": 4,
   "revenue_this_month": 312000.0,
   "bookings_count": 14,
   "active_bookings_count": 5,
@@ -1269,11 +1699,16 @@ available_units(r, [ci, co)) = MIN_{d in [ci, co)} free(d)      // 0, если �
 | Формат `YYYY-MM-DD` | все даты | 422 |
 | `check_in < check_out` | поиск, карточка | 400 `Дата заезда должна быть раньше даты выезда` |
 | `check_in < check_out` | `POST /bookings` | 422 (Pydantic-валидатор, `Дата заезда должна быть раньше даты выезда`) |
-| `check_in >= сегодня (UTC)` | `POST /bookings` | 400 `Дата заезда не может быть в прошлом` |
+| `check_in < check_out` | `GET /rooms/{id}/price-quote` | 422 `Дата заезда должна быть раньше даты выезда` (`detail` — строка) |
+| `check_in >= сегодня (UTC)` | `POST /bookings`, `GET /rooms/{id}/price-quote` | 400 `Дата заезда не может быть в прошлом` |
 | `start_date < end_date` | `POST /owner/rooms/{id}/blocks` | 422 (Pydantic-валидатор, `Дата начала должна быть раньше даты окончания`) |
+| `start_date < end_date` | `POST /owner/rooms/{id}/seasonal-prices` | 422 (Pydantic-валидатор, `Дата начала должна быть раньше даты окончания`) |
+| итоговый `start_date < end_date` | `PATCH /owner/seasonal-prices/{id}` | 422 `Дата начала должна быть раньше даты окончания` (`detail` — строка) |
 | `start_date >= сегодня (UTC)` | `POST /owner/rooms/{id}/blocks` | 400 `Дата начала блокировки не может быть в прошлом` |
+| `start_date >= сегодня (UTC)` | `POST /owner/rooms/{id}/seasonal-prices`; `PATCH /owner/seasonal-prices/{id}` (если `start_date` передан и изменён на прошлое) | 400 `Дата начала не может быть в прошлом` |
 | длительность блокировки > 366 дней | `POST /owner/rooms/{id}/blocks` | 400 `Длительность блокировки не может превышать 366 дней` |
 | `from_date < to_date` | `GET /owner/rooms/{id}/blocks` | 400 `Дата начала должна быть раньше даты окончания` |
+| `valid_from <= valid_until` | `POST /owner/hotels/{id}/promos`, `PATCH /owner/promos/{id}` | 422 `Дата начала действия не может быть позже даты окончания` |
 | `check_in`/`check_out` только парой | `GET /hotels`, `GET /hotels/{id}` | 400 `Параметры check_in и check_out должны передаваться вместе` |
 | `from_date`/`to_date` только парой | `GET /owner/rooms/{id}/blocks` | 422 `Параметры from_date и to_date должны передаваться вместе` |
 | `min_price <= max_price` | `GET /hotels` | 400 `Минимальная цена не может быть больше максимальной` |
@@ -1281,9 +1716,36 @@ available_units(r, [ci, co)) = MIN_{d in [ci, co)} free(d)      // 0, если �
 ### 6.3. Отмена и отзывы
 
 - Отмена: `confirmed → cancelled`; повторная отмена **идемпотентна** — `200` с прежним `cancelled_at` (и для `POST /bookings/{id}/cancel`, и для `PATCH /owner/bookings/{id}`). Отменять может владелец брони или владелец отеля этой брони; остальным → 404.
+- При отмене подтверждённой брони с `promo_code_id`: в той же транзакции строка промокода блокируется `FOR UPDATE`, `used_count = GREATEST(used_count - 1, 0)`. Повторная отмена уже отменённой брони не уменьшает `used_count` повторно. Если промокод был удалён (`promo_code_id IS NULL`), уменьшать нечего; снимок `promo_code` в брони сохраняется.
 - Отзыв: только к своей брони; комментарий 3..2000 символов после trim; `status=confirmed`; `check_out <= сегодня`; один отзыв на бронь (`UNIQUE(booking_id)`); рейтинг 1..10; ошибки: 422 для короткого комментария, 400 для статуса/даты, 409 для повтора, 404 для чужой/несуществующей брони.
 - `can_review = (status == "confirmed") AND (check_out <= сегодня) AND (review_id is null)`.
 - Рейтинг отеля = `ROUND(AVG(reviews.rating), 1)`, `0.0` при отсутствии отзывов; `reviews_count` = число отзывов.
+
+### 6.4. Сезонные цены, промокоды и расчёт стоимости
+
+**Ночь и сезонная цена.** Для `d ∈ [check_in, check_out)` берётся сезонный период категории с `start_date <= d < end_date`; периоды одной категории не пересекаются, поэтому подходит максимум один. Если период найден: `price_per_night(d) = seasonal.price_per_night`, `seasonal_price_id/seasonal_label` — из периода; иначе `price_per_night(d) = room_types.price_per_night`, `seasonal_* = null`.
+
+**Формулы (все округления `ROUND_HALF_UP` до 2 знаков):**
+
+```
+night_price(d) = round(price_per_night(d), 2)
+base_subtotal  = round(base_price_per_night * nights * rooms_count, 2)
+subtotal       = round(SUM_{d} night_price(d) * rooms_count, 2)
+seasonal_adjustment = subtotal - base_subtotal
+discount_amount(percent) = round(subtotal * discount_value / 100, 2)
+discount_amount(fixed)   = min(round(discount_value, 2), subtotal)
+discount_amount          = 0, если промокод не применён
+total_price              = max(0, subtotal - discount_amount)
+```
+
+`price_per_night` в брони для новых броней = `round(subtotal / (nights * rooms_count), 2)` (средняя цена за ночь до скидки); в `RoomTypeOut.average_price_per_night` — то же для требуемого числа номеров. `daily_prices` содержит по элементу на каждую ночь `d` с полями `date`, `base_price`, `price_per_night`, `seasonal_price_id`, `seasonal_label`; для старых броней без снимка `base_price = price_per_night(брони)`, `price_per_night = price_per_night(брони)`, `seasonal_* = null`.
+
+**Проверка и учёт промокода:**
+
+- Код нормализуется `trim` + `upper`; пустой код в `BookingCreateRequest` → `null`; в `price-quote` пустой query-параметр игнорируется.
+- Порядок проверки (одинаков для `POST /bookings` и `GET /rooms/{id}/price-quote`): найден (`404`) → `promo.hotel_id == room_type.hotel_id` (`400`) → `is_active` (`400`) → `valid_from <= сегодня UTC <= valid_until` (`400`: до начала — `Промокод ещё не действует`, после окончания — `Срок действия промокода истёк`) → `max_uses IS NULL OR used_count < max_uses` (`409`).
+- `used_count` = число подтверждённых броней с этим промокодом. Создание брони под блокировкой `room_types` и строки промокода `FOR UPDATE` увеличивает `used_count` на 1; отмена подтверждённой брони с промокодом под блокировкой брони и промокода `FOR UPDATE` уменьшает на 1 не ниже 0. `price-quote` `used_count` не меняет. Ошибка любой проверки в `POST /bookings` откатывает транзакцию и бронь не создаётся.
+- Снимок брони (`base_subtotal`, `subtotal`, `discount_amount`, `total_price`, `promo_code`, `daily_prices`) неизменен после создания; изменение/удаление сезонных цен и промокодов его не меняет.
 
 ## 7. Сводная таблица query-параметров
 
@@ -1305,6 +1767,10 @@ available_units(r, [ci, co)) = MIN_{d in [ci, co)} free(d)      // 0, если �
 | | `guests` | int | 1 | ≥1; учитывается только с датами |
 | `GET /hotels/{id}/reviews` | `page` | int | 1 | ≥1 |
 | | `page_size` | int | 5 | 1..50 |
+| `GET /rooms/{id}/price-quote` | `check_in` | date | — | Обязателен; ≥ сегодня UTC, < `check_out` |
+| | `check_out` | date | — | Обязателен; exclusive, > `check_in` |
+| | `rooms_count` | int | 1 | ≥1 |
+| | `promo_code` | string | — | ≤32; trim+upper; пустая строка игнорируется |
 | `GET /bookings` | `status` | enum | — | `confirmed\|cancelled` |
 | `GET /owner/rooms/{id}/blocks` | `from_date` | date | — | Вместе с `to_date` |
 | | `to_date` | date | — | Вместе с `from_date`, > `from_date` |
@@ -1329,6 +1795,7 @@ available_units(r, [ci, co)) = MIN_{d in [ci, co)} free(d)      // 0, если �
 | GET | `/meta/cities` | — | 200 | — | `City[]` (алиас) |
 | GET | `/hotels` | opt. Bearer | 200 | — | `Paginated<HotelSummary>` |
 | GET | `/hotels/{id}` | opt. Bearer | 200 | — | `HotelDetail` |
+| GET | `/rooms/{id}/price-quote` | — | 200 | — | `PriceQuote` |
 | GET | `/hotels/{id}/reviews` | — | 200 | — | `Paginated<Review>` |
 | POST | `/hotels/{id}/favorite` | Bearer | 201/200 | — | `{hotel_id, is_favorite}` |
 | DELETE | `/hotels/{id}/favorite` | Bearer | 204 | — | — |
@@ -1350,6 +1817,14 @@ available_units(r, [ci, co)) = MIN_{d in [ci, co)} free(d)      // 0, если �
 | POST | `/owner/rooms/{id}/blocks` | owner | 201 | `RoomBlockCreateRequest` | `RoomBlock` |
 | GET | `/owner/rooms/{id}/blocks` | owner | 200 | — | `RoomBlock[]` |
 | DELETE | `/owner/blocks/{id}` | owner | 204 | — | — |
+| GET | `/owner/rooms/{id}/seasonal-prices` | owner | 200 | — | `SeasonalPrice[]` |
+| POST | `/owner/rooms/{id}/seasonal-prices` | owner | 201 | `SeasonalPriceCreateRequest` | `SeasonalPrice` |
+| PATCH | `/owner/seasonal-prices/{id}` | owner | 200 | `SeasonalPriceUpdateRequest` | `SeasonalPrice` |
+| DELETE | `/owner/seasonal-prices/{id}` | owner | 204 | — | — |
+| GET | `/owner/hotels/{id}/promos` | owner | 200 | — | `PromoCode[]` |
+| POST | `/owner/hotels/{id}/promos` | owner | 201 | `PromoCodeCreateRequest` | `PromoCode` |
+| PATCH | `/owner/promos/{id}` | owner | 200 | `PromoCodeUpdateRequest` | `PromoCode` |
+| DELETE | `/owner/promos/{id}` | owner | 204 | — | — |
 | GET | `/owner/bookings` | owner | 200 | — | `Paginated<OwnerBooking>` |
 | PATCH | `/owner/bookings/{id}` | owner | 200 | `{status:"cancelled"}` | `OwnerBooking` |
 | GET | `/owner/stats` | owner | 200 | — | `OwnerStats` |
@@ -1357,7 +1832,7 @@ available_units(r, [ci, co)) = MIN_{d in [ci, co)} free(d)      // 0, если �
 ## 9. Инварианты контракта (чек-лист для backend и frontend)
 
 1. Все прикладные пути начинаются с `/api/v1`; health — `/api/health`; docs — `/api/docs`, `/api/openapi.json`, `/api/redoc`.
-2. Ошибки 400/401/403/404/409 — `{"detail": "..."}`; 422 — стандартный список FastAPI.
+2. Ошибки 400/401/403/404/409 — `{"detail": "..."}`; 422 — стандартный список FastAPI, а для прикладных проверок (промокоды, сезонные цены, отзыв, блокировки, профиль) — `{"detail": "..."}` строка.
 3. Чужой ресурс → 404; `guest` на `/owner/*` → 403.
 4. Даты — `YYYY-MM-DD`; `datetime` — ISO 8601 UTC `...Z`; деньги — JSON numbers (2 знака); рейтинг отеля — 1 знак; рейтинг отзыва — целое 1..10.
 5. `check_out`/`end_date` exclusive; `nights = check_out - check_in`; `check_in >= сегодня` для новых броней; `start_date >= сегодня` для новых блокировок.
@@ -1370,3 +1845,7 @@ available_units(r, [ci, co)) = MIN_{d in [ci, co)} free(d)      // 0, если �
 12. `GET /favorites` возвращает `HotelSummary[]` (не пагинацию), отсортированные по дате добавления; `GET /favorites/ids` — `int[]` по возрастанию.
 13. Владелец не может удалить отель с любыми бронями (409) и категорию с активными бронями (409); удаление категории с историческими бронями — soft-delete.
 14. Все списки имеют детерминированную сортировку (см. разделы выше) — frontend и тесты могут на неё опираться.
+15. Сезонные цены: `start_date` включительно, `end_date` exclusive; периоды одной категории не пересекаются (409); новая/изменённая `start_date` не может быть в прошлом (400); изменение/удаление сезонной цены не меняет существующие брони. В `RoomTypeOut` `price_per_night` всегда базовая цена, `total_price` при датах — сезонный subtotal, `base_total_price`, `average_price_per_night`, `has_seasonal_prices` согласованы с §4.9; `min_price` отелей при датах — минимум `average_price_per_night` подходящих категорий.
+16. Промокоды: `code` хранится в UPPER и уникален глобально; `used_count` = число подтверждённых броней с кодом (только чтение через API); `max_uses` можно уменьшить только до значения `>= used_count` (409). Создание брони с валидным промокодом увеличивает `used_count`, отмена подтверждённой брони с промокодом уменьшает его не ниже 0; ошибка промокода не создаёт бронь. Снимки `promo_code`, `discount_amount`, `subtotal`, `base_subtotal`, `daily_prices` брони неизменны после создания даже при изменении/удалении промокода или сезонных цен.
+17. `price-quote` — публичный read-only расчёт (без проверки доступности и без увеличения `used_count`); `POST /bookings` и `price-quote` используют одинаковые порядок проверки промокода и формулы округления `ROUND_HALF_UP` (цена каждой ночи округляется до 2 знаков до суммирования).
+18. `OwnerStats` содержит `gross_revenue = SUM(subtotal)`, `discounts_total = SUM(discount_amount)`, `bookings_with_promo_count` по подтверждённым броням периода; все метрики выручки (`total_revenue`, `revenue_this_month`, `revenue_by_day`, `occupancy_by_hotel.revenue`, `top_rooms.revenue`) считаются по итоговому `total_price` (уже с сезонными ценами и скидкой).
