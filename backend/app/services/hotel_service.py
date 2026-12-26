@@ -18,6 +18,7 @@ from ..models import (
     HotelPhoto,
     Review,
     RoomType,
+    SeasonalPrice,
 )
 from ..schemas import (
     AmenityOut,
@@ -31,6 +32,7 @@ from ..schemas import (
     ReviewPage,
     RoomTypeOut,
 )
+from .pricing_service import calculate_pricing
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +158,38 @@ def base_min_price(hotel: Hotel) -> float:
     return money(min(room.price_per_night for room in rooms))
 
 
+def has_seasonal_overlap(
+    seasonal_prices: Iterable[SeasonalPrice],
+    check_in: date,
+    check_out: date,
+) -> bool:
+    """True when any seasonal period intersects the half-open stay range."""
+    return any(
+        period.start_date < check_out and period.end_date > check_in
+        for period in seasonal_prices
+    )
+
+
+def average_price_per_night_for_room(
+    room_type: RoomType,
+    check_in: date,
+    check_out: date,
+    guests: int | None,
+) -> float:
+    """Seasonal average price per night for required rooms (rounded to 2dp)."""
+    nights = (check_out - check_in).days
+    required_rooms = rooms_needed(room_type, guests)
+    pricing = calculate_pricing(
+        room_type,
+        check_in,
+        check_out,
+        required_rooms,
+        room_type.seasonal_prices,
+        None,
+    )
+    return money(pricing["subtotal"] / (nights * required_rooms))
+
+
 def hotel_rating_reviews(hotel: Hotel) -> tuple[float, int]:
     reviews = list(hotel.reviews)
     if not reviews:
@@ -183,7 +217,37 @@ def room_type_out(
     *,
     available_units: int,
     total_price: float | None,
+    check_in: date | None = None,
+    check_out: date | None = None,
+    guests: int | None = None,
+    seasonal_prices: Iterable[SeasonalPrice] | None = None,
 ) -> RoomTypeOut:
+    periods = list(
+        seasonal_prices if seasonal_prices is not None else room_type.seasonal_prices
+    )
+    total_price_value = total_price
+    base_total_price: float | None = None
+    average_price_per_night: float | None = None
+    has_seasonal_prices = bool(periods)
+
+    if check_in is not None and check_out is not None:
+        nights = (check_out - check_in).days
+        required_rooms = rooms_needed(room_type, guests)
+        pricing = calculate_pricing(
+            room_type,
+            check_in,
+            check_out,
+            required_rooms,
+            periods,
+            None,
+        )
+        total_price_value = pricing["subtotal"]
+        base_total_price = pricing["base_subtotal"]
+        average_price_per_night = money(
+            pricing["subtotal"] / (nights * required_rooms)
+        )
+        has_seasonal_prices = has_seasonal_overlap(periods, check_in, check_out)
+
     return RoomTypeOut(
         id=room_type.id,
         hotel_id=room_type.hotel_id,
@@ -196,7 +260,10 @@ def room_type_out(
         total_units=room_type.total_units,
         amenities=sorted(amenity.code for amenity in room_type.amenities),
         available_units=available_units,
-        total_price=total_price,
+        total_price=total_price_value,
+        base_total_price=base_total_price,
+        average_price_per_night=average_price_per_night,
+        has_seasonal_prices=has_seasonal_prices,
     )
 
 
@@ -216,11 +283,16 @@ def build_hotel_summary(
         available = True
         min_price = base_price
     else:
-        qualifying_prices: list[Decimal] = []
+        qualifying_prices: list[float] = []
         for room in rooms:
+            required_rooms = rooms_needed(room, guests)
             units = available_units_for_room(room, check_in, check_out)
-            if units >= rooms_needed(room, guests):
-                qualifying_prices.append(room.price_per_night)
+            if units >= required_rooms:
+                qualifying_prices.append(
+                    average_price_per_night_for_room(
+                        room, check_in, check_out, guests
+                    )
+                )
         available = bool(qualifying_prices)
         min_price = (
             money(min(qualifying_prices)) if qualifying_prices else base_price
@@ -260,17 +332,20 @@ def build_hotel_detail(
     )
 
     has_dates = check_in is not None and check_out is not None
-    nights = (check_out - check_in).days if has_dates else 0
 
     room_outputs: list[RoomTypeOut] = []
     for room in active_room_types(hotel):
         units = available_units_for_room(room, check_in, check_out)
-        total_price: float | None = None
-        if has_dates and check_in is not None and check_out is not None:
-            needed = rooms_needed(room, guests)
-            total_price = money(room.price_per_night * nights * needed)
         room_outputs.append(
-            room_type_out(room, available_units=units, total_price=total_price)
+            room_type_out(
+                room,
+                available_units=units,
+                total_price=None,
+                check_in=check_in if has_dates else None,
+                check_out=check_out if has_dates else None,
+                guests=guests if has_dates else None,
+                seasonal_prices=room.seasonal_prices,
+            )
         )
 
     return HotelDetail(
@@ -295,6 +370,7 @@ def hotel_load_options() -> tuple:
         selectinload(Hotel.photos),
         selectinload(Hotel.amenities),
         selectinload(Hotel.room_types).selectinload(RoomType.amenities),
+        selectinload(Hotel.room_types).selectinload(RoomType.seasonal_prices),
         selectinload(Hotel.room_types).selectinload(RoomType.bookings),
         selectinload(Hotel.room_types).selectinload(RoomType.blocks),
         selectinload(Hotel.bookings),
@@ -521,12 +597,14 @@ async def list_cities(session: AsyncSession) -> list[CityOut]:
 
 __all__ = [
     "active_room_types",
+    "average_price_per_night_for_room",
     "available_units_for_room",
     "base_min_price",
     "build_hotel_detail",
     "build_hotel_summary",
     "fetch_hotel",
     "get_hotel_detail",
+    "has_seasonal_overlap",
     "hotel_load_options",
     "hotel_rating_reviews",
     "list_amenities",

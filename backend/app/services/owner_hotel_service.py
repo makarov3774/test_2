@@ -137,6 +137,7 @@ async def _fetch_owned_room(
         )
         .options(
             selectinload(RoomType.amenities),
+            selectinload(RoomType.seasonal_prices),
             selectinload(RoomType.bookings),
             selectinload(RoomType.blocks),
             selectinload(RoomType.hotel),
@@ -366,6 +367,7 @@ async def create_room_type(
         room,
         available_units=room.total_units,
         total_price=None,
+        seasonal_prices=[],
     )
 
 
@@ -420,6 +422,7 @@ async def update_room_type(
         room,
         available_units=room.total_units,
         total_price=None,
+        seasonal_prices=room.seasonal_prices,
     )
 
 
