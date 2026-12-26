@@ -57,7 +57,7 @@ CREATE TYPE booking_status AS ENUM ('confirmed', 'cancelled');
 |---|---|---|---|---|
 | `id` | INTEGER identity | нет | — | PK |
 | `email` | VARCHAR(255) | нет | — | UNIQUE; хранится в lower-case (нормализует backend) |
-| `password_hash` | VARCHAR(255) | нет | — | bcrypt-хеш |
+| `password_hash` | VARCHAR(255) | нет | — | Argon2-хеш (`pwdlib[argon2]`, `PasswordHash.recommended()`) |
 | `full_name` | VARCHAR(200) | нет | — | trim, не пустая |
 | `phone` | VARCHAR(32) | да | NULL | — |
 | `role` | `user_role` | нет | `'guest'` | — |
@@ -70,7 +70,7 @@ CREATE TYPE booking_status AS ENUM ('confirmed', 'cancelled');
 
 ### 4.2. `amenities`
 
-Справочник удобств (14 записей, см. §6.1).
+Справочник удобств (14 стандартных записей из seed, см. §7.3). Может дополняться: при создании/обновлении категории номера с неизвестным кодом удобства backend автоматически создаёт запись с `code=<код>`, `name=<код>`, `icon="Sparkles"`.
 
 | Колонка | Тип | Null | Default | Ограничения |
 |---|---|---|---|---|
@@ -155,13 +155,14 @@ CREATE TYPE booking_status AS ENUM ('confirmed', 'cancelled');
 
 - PK (`room_type_id`, `amenity_id`)
 - Индекс `ix_room_type_amenities_amenity_id` (`amenity_id`)
+- В отличие от удобств отеля (`POST/PATCH /owner/hotels` отклоняют неизвестный код с 400), удобства категории (`POST/PATCH /owner/rooms`) принимают произвольные коды: отсутствующая запись `amenities` создаётся автоматически (`name=code`, `icon="Sparkles"`).
 
 ### 4.8. `bookings`
 
 | Колонка | Тип | Null | Default | Ограничения |
 |---|---|---|---|---|
 | `id` | INTEGER identity | нет | — | PK |
-| `code` | VARCHAR(20) | нет | — | UNIQUE; формат `SH-XXXXXXXX` (seed: `SH-SEED-BNNN`) |
+| `code` | VARCHAR(20) | нет | — | UNIQUE; формат `STH-XXXXXXXX` (префикс `STH-` + 8 символов `A-Z0-9`); seed: `SH-SEED-BNNN` |
 | `user_id` | INTEGER | нет | — | FK → `users.id` `ON DELETE RESTRICT` (гость) |
 | `hotel_id` | INTEGER | нет | — | FK → `hotels.id` `ON DELETE RESTRICT` |
 | `room_type_id` | INTEGER | нет | — | FK → `room_types.id` `ON DELETE RESTRICT` |
@@ -209,6 +210,8 @@ CREATE TYPE booking_status AS ENUM ('confirmed', 'cancelled');
 - `uq_reviews_booking_id` UNIQUE (`booking_id`)
 - `ix_reviews_hotel_created` (`hotel_id`, `created_at DESC`, `id DESC`) — список отзывов отеля
 - `ix_reviews_user_id` (`user_id`)
+
+Примечание: ограничение БД допускает непустой комментарий (после trim) длиной до 2000 символов; прикладной сервис дополнительно требует минимум 3 символа после trim (`422` `Комментарий должен содержать минимум 3 символа`).
 
 ### 4.10. `favorites`
 
@@ -318,7 +321,7 @@ SELECT COALESCE(MIN(GREATEST(free, 0)), 0) FROM calc;
 
 Уровень изоляции — **READ COMMITTED** (по умолчанию PostgreSQL).
 
-- **Создание брони** (`POST /bookings`): `BEGIN` → `SELECT ... FROM room_types WHERE id = :room_type_id AND deleted_at IS NULL FOR UPDATE` → проверка гостей/вместимости → расчёт доступности → если `available_units < rooms_count` → `ROLLBACK` и 409 → `INSERT INTO bookings (status='confirmed', ...)` → `COMMIT`.
+- **Создание брони** (`POST /bookings`): `BEGIN` → `SELECT ... FROM room_types WHERE id = :room_type_id AND deleted_at IS NULL FOR UPDATE` → расчёт доступности (пик занятости на диапазоне) → если свободных номеров меньше `rooms_count` → `ROLLBACK` и 409 → проверка гостей/вместимости (`guests <= capacity * rooms_count`, иначе 400) → `INSERT INTO bookings (status='confirmed', ...)` → `COMMIT`.
 - **Создание блокировки** (`POST /owner/rooms/{id}/blocks`): `BEGIN` → `SELECT rt.* FROM room_types rt JOIN hotels h ON h.id = rt.hotel_id WHERE rt.id = :id AND h.owner_id = :uid AND rt.deleted_at IS NULL FOR UPDATE OF rt` → проверка `quantity <= total_units` → расчёт доступности → если `available_units < quantity` → `ROLLBACK` и 409 → `INSERT INTO room_blocks` → `COMMIT`.
 - **Почему нет овербукинга:** обе операции захватывают эксклюзивную блокировку одной и той же строки `room_types` **до** запроса доступности. Вторая транзакция ждёт коммита первой; после его завершения её запрос (READ COMMITTED — свежий снимок на каждый оператор) видит вставленную бронь/блокировку и получает 409, если мест не хватает. Бронирование и блокировка одной категории сериализуются.
 - **Отмена** блокирует строку брони `FOR UPDATE`; освобождение инвентаря не приводит к овербукингу (конкурентный запрос может лишь консервативно получить 409).
@@ -346,7 +349,7 @@ Seed также пересчитывает `rating`/`reviews_count` для вс�
 
 ### 7.1. Запуск и идемпотентность
 
-- Запуск: `python -m app.seed` (в контейнере — из `backend/entrypoint.sh` после `alembic upgrade head`).
+- Запуск: `python -m app.seed` (всегда выполняет идемпотентный seed). В контейнере `backend/entrypoint.sh` запускает его после `alembic upgrade head`, если `SEED_ON_START` не отключён (по умолчанию `true`; значения `true`/`1`/`yes` — включён, иначе seed пропускается).
 - Весь seed выполняется в **одной транзакции**; при ошибке — rollback.
 - Seed **идемпотентен**: повторный запуск не создаёт дублей и не меняет пароли/даты уже созданных сущностей.
 - Ключи идемпотентности:
@@ -361,7 +364,7 @@ Seed также пересчитывает `rating`/`reviews_count` для вс�
   - избранное — `(user_id, hotel_id)` (`ON CONFLICT DO NOTHING`).
 - После загрузки — пересчитать `rating` и `reviews_count` всех отелей по таблице `reviews` (SQL из §6.3).
 - Даты seed-броней задаются относительно `T = date.today()` (UTC) в момент **первого** запуска. Повторный запуск в другой день не сдвигает уже созданные брони (они находятся по `code`).
-- Пароли хешируются тем же bcrypt-хешером, что и в `security.py`, при каждом создании пользователя (в коде seed хранятся открытые демо-пароли из таблицы ниже — они публичные демо-учётки).
+- Пароли хешируются тем же Argon2-хешером (`pwdlib`), что и в `security.py`, при каждом создании пользователя (в коде seed хранятся открытые демо-пароли из таблицы ниже — они публичные демо-учётки).
 - Демо-брони имеют коды `SH-SEED-B001` … `SH-SEED-B027` (детерминированно).
 
 ### 7.2. Демо-пользователи
@@ -392,7 +395,7 @@ Seed также пересчитывает `rating`/`reviews_count` для вс�
 | 13 | `workspace` | Рабочее место | `Laptop` |
 | 14 | `laundry` | Прачечная | `WashingMachine` |
 
-\* `id` — порядок вставки при пустой БД; код не должен завязываться на конкретные `id`, используйте `code`.
+\* `id` — порядок вставки при пустой БД; код не должен завязываться на конкретные `id`, используйте `code`. При добавлении владельцем категории с произвольным кодом удобства в таблице появится дополнительная запись (`name=code`, `icon="Sparkles"`), поэтому фактический список `GET /amenities` может быть длиннее 14.
 
 ### 7.4. Отели
 

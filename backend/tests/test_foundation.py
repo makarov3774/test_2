@@ -253,7 +253,7 @@ def test_password_hashing_and_jwt() -> None:
     assert decode_access_token(create_access_token(42, expires_delta=timedelta(seconds=-5))) is None
 
 
-async def test_auth_dependencies_and_stub_errors(client, make_user, auth_headers) -> None:
+async def test_auth_dependencies_and_endpoint_statuses(client, make_user, auth_headers) -> None:
     response = await client.get("/api/v1/auth/me")
     assert response.status_code == 401
     assert response.json() == {"detail": "Требуется авторизация"}
@@ -275,7 +275,8 @@ async def test_auth_dependencies_and_stub_errors(client, make_user, auth_headers
 
     owner = await make_user(role="owner")
     response = await client.get("/api/v1/owner/hotels", headers=auth_headers(owner))
-    assert response.status_code == 501
+    assert response.status_code == 200
+    assert response.json() == []
     response = await client.get(
         "/api/v1/owner/stats?period=15", headers=auth_headers(owner)
     )
@@ -286,7 +287,9 @@ async def test_auth_dependencies_and_stub_errors(client, make_user, auth_headers
     )
     assert response.status_code == 401
     response = await client.get("/api/v1/hotels")
-    assert response.status_code == 501
+    assert response.status_code == 200
+    assert response.json()["items"] == []
+    assert response.json()["total"] == 0
 
     response = await client.get("/api/v1/does-not-exist")
     assert response.status_code == 404
