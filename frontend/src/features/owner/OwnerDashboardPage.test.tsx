@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ApiError, get } from '../../api/client';
 import type { OwnerStats } from '../../types/api';
@@ -39,6 +39,9 @@ const baseStats: OwnerStats = {
   from_date: '2026-11-27',
   to_date: '2026-12-26',
   total_revenue: 486500,
+  gross_revenue: 500000,
+  discounts_total: 13500,
+  bookings_with_promo_count: 3,
   revenue_this_month: 312000,
   bookings_count: 14,
   active_bookings_count: 5,
@@ -107,6 +110,50 @@ describe('OwnerDashboardPage', () => {
     const occupancyBar = screen.getByRole('progressbar', { name: 'Загрузка' });
     expect(occupancyBar).toHaveAttribute('aria-valuenow', '37');
     expect(mockGet).toHaveBeenCalledWith('/owner/stats', { period: 30 });
+  });
+
+  it('показывает детализацию выручки: до скидок, скидки и брони с промокодом', async () => {
+    mockGet.mockResolvedValue(baseStats);
+    renderWithProviders(<OwnerDashboardPage />, { route: '/owner' });
+
+    expect(await screen.findByText('Детализация выручки')).toBeInTheDocument();
+    expect(screen.getByText(/С учётом сезонных цен и скидок/)).toBeInTheDocument();
+
+    const grossItem = screen.getByText('До скидок').closest('div');
+    expect(grossItem).not.toBeNull();
+    expect(within(grossItem as HTMLElement).getByText('500 000 ₽')).toBeInTheDocument();
+
+    const discountsItem = screen.getByText('Скидки по промокодам').closest('div');
+    expect(discountsItem).not.toBeNull();
+    expect(within(discountsItem as HTMLElement).getByText('13 500 ₽')).toBeInTheDocument();
+
+    const promoBookingsItem = screen.getByText('Броней с промокодом').closest('div');
+    expect(promoBookingsItem).not.toBeNull();
+    expect(within(promoBookingsItem as HTMLElement).getByText('3')).toBeInTheDocument();
+  });
+
+  it('показывает нули в детализации, если новые поля статистики отсутствуют', async () => {
+    const legacyStats: OwnerStats = { ...baseStats };
+    delete legacyStats.gross_revenue;
+    delete legacyStats.discounts_total;
+    delete legacyStats.bookings_with_promo_count;
+    mockGet.mockResolvedValue(legacyStats);
+
+    renderWithProviders(<OwnerDashboardPage />, { route: '/owner' });
+
+    expect(await screen.findByText('Детализация выручки')).toBeInTheDocument();
+
+    const grossItem = screen.getByText('До скидок').closest('div');
+    expect(grossItem).not.toBeNull();
+    expect(within(grossItem as HTMLElement).getByText('0 ₽')).toBeInTheDocument();
+
+    const discountsItem = screen.getByText('Скидки по промокодам').closest('div');
+    expect(discountsItem).not.toBeNull();
+    expect(within(discountsItem as HTMLElement).getByText('0 ₽')).toBeInTheDocument();
+
+    const promoBookingsItem = screen.getByText('Броней с промокодом').closest('div');
+    expect(promoBookingsItem).not.toBeNull();
+    expect(within(promoBookingsItem as HTMLElement).getByText('0')).toBeInTheDocument();
   });
 
   it('переключает период 30/90/365 и запрашивает статистику заново', async () => {

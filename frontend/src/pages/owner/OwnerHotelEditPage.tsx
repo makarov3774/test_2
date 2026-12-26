@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   BedDouble,
   Building2,
+  CalendarDays,
   CalendarRange,
   Pencil,
   Plus,
@@ -12,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { Alert } from '../../components/ui/Alert';
+import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
@@ -43,6 +45,8 @@ import {
   roomToFormValues,
 } from '../../features/owner/RoomForm';
 import { AvailabilityManager } from '../../features/owner/AvailabilityManager';
+import { PromoCodeManager } from '../../features/owner/PromoCodeManager';
+import { SeasonalPricesManager } from '../../features/owner/SeasonalPricesManager';
 import { useAmenities } from '../../features/owner/useAmenities';
 import {
   createOwnerRoom,
@@ -103,6 +107,7 @@ export default function OwnerHotelEditPage() {
   const [roomModalError, setRoomModalError] = useState<string | null>(null);
   const [deleteRoomTarget, setDeleteRoomTarget] = useState<RoomType | null>(null);
   const [availabilityRoom, setAvailabilityRoom] = useState<RoomType | null>(null);
+  const [seasonalRoom, setSeasonalRoom] = useState<RoomType | null>(null);
 
   const hotelQuery = useQuery({
     queryKey: ownerKeys.hotel(hotelId),
@@ -407,6 +412,13 @@ export default function OwnerHotelEditPage() {
                     {room.description && (
                       <p className="owner-room-card__description">{room.description}</p>
                     )}
+                    {room.has_seasonal_prices && (
+                      <div className="owner-room-card__badges">
+                        <Badge variant="accent" size="sm" icon={CalendarDays}>
+                          Есть сезонные цены
+                        </Badge>
+                      </div>
+                    )}
                   </div>
                   <Price value={room.price_per_night} perNight />
                 </div>
@@ -463,6 +475,14 @@ export default function OwnerHotelEditPage() {
                     Доступность
                   </Button>
                   <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={CalendarDays}
+                    onClick={() => setSeasonalRoom(room)}
+                  >
+                    Сезонные цены
+                  </Button>
+                  <Button
                     variant="danger-ghost"
                     size="sm"
                     icon={Trash2}
@@ -475,6 +495,23 @@ export default function OwnerHotelEditPage() {
             ))}
           </div>
         )}
+      </section>
+
+      <section className="owner-promos-section" aria-labelledby="owner-promos-title">
+        <Card className="owner-promos-card">
+          <div className="owner-card-heading">
+            <div>
+              <h2 id="owner-promos-title" className="owner-card-title">
+                Промокоды
+              </h2>
+              <p className="owner-card-subtitle">
+                Скидки по промокодам для гостей. Удаление промокода не изменяет уже оформленные
+                брони.
+              </p>
+            </div>
+          </div>
+          <PromoCodeManager hotelId={hotelId} hotelName={hotel.name} />
+        </Card>
       </section>
 
       <Modal
@@ -546,6 +583,12 @@ export default function OwnerHotelEditPage() {
       />
 
       <AvailabilityManager room={availabilityRoom} onClose={() => setAvailabilityRoom(null)} />
+      <SeasonalPricesManager
+        open={Boolean(seasonalRoom)}
+        room={seasonalRoom}
+        hotelId={hotelId}
+        onClose={() => setSeasonalRoom(null)}
+      />
     </OwnerShell>
   );
 }
