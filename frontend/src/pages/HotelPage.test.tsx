@@ -5,6 +5,7 @@ import { Route, Routes, useLocation } from 'react-router-dom';
 import HotelPage from './HotelPage';
 import { ApiError, apiClient, type QueryParams } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { addDaysISO } from '../lib/format';
 import { guestUser, renderWithProviders } from '../test/render';
 import {
   CHECK_IN,
@@ -16,7 +17,7 @@ import {
   review2,
   reviewPage,
 } from '../features/hotels/__tests__/fixtures';
-import type { HotelDetail, ReviewPage } from '../types/api';
+import type { DailyPrice, HotelDetail, PriceQuote, ReviewPage, RoomType } from '../types/api';
 
 vi.mock('../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/client')>();
@@ -62,11 +63,45 @@ const postMock = vi.mocked(apiClient.post);
 
 let hotelHandler: (query: QueryParams) => HotelDetail | Promise<HotelDetail>;
 let reviewsHandler: (query: QueryParams) => ReviewPage | Promise<ReviewPage>;
+let quoteHandler: (roomTypeId: number, query: QueryParams) => PriceQuote | Promise<PriceQuote>;
 let authUser = guestUser;
 
 const HOTEL_ROUTE = `/hotels/1?check_in=${CHECK_IN}&check_out=${CHECK_OUT}&guests=3`;
 
-function renderHotelPage() {
+function makeDailyPrices(basePrice: number): DailyPrice[] {
+  return [0, 1, 2].map((offset) => ({
+    date: addDaysISO(CHECK_IN, offset),
+    base_price: basePrice,
+    price_per_night: basePrice,
+    seasonal_price_id: null,
+    seasonal_label: null,
+  }));
+}
+
+function makeQuote(roomTypeId: number, query: QueryParams): PriceQuote {
+  const roomsCount = Math.max(1, Number(query.rooms_count ?? 1));
+  const basePrice = roomTypeId === 102 ? 9000 : 5000;
+  const nights = 3;
+  const dailyPrices = makeDailyPrices(basePrice);
+  const subtotal = basePrice * nights * roomsCount;
+  return {
+    room_type_id: roomTypeId,
+    check_in: String(query.check_in ?? CHECK_IN),
+    check_out: String(query.check_out ?? CHECK_OUT),
+    nights,
+    rooms_count: roomsCount,
+    base_price_per_night: basePrice,
+    daily_prices: dailyPrices,
+    base_subtotal: subtotal,
+    subtotal,
+    seasonal_adjustment: 0,
+    promo: null,
+    discount_amount: 0,
+    total_price: subtotal,
+  };
+}
+
+function renderHotelPage(route = HOTEL_ROUTE) {
   return renderWithProviders(
     <Routes>
       <Route
@@ -98,12 +133,18 @@ function renderHotelPage() {
         }
       />
     </Routes>,
-    { route: HOTEL_ROUTE },
+    { route },
   );
 }
 
 function hotelQuery() {
   return (getMock.mock.calls.find(([path]) => path === '/hotels/1')?.[1] ?? {}) as QueryParams;
+}
+
+function quoteCalls(roomTypeId: number) {
+  return getMock.mock.calls.filter(
+    ([path]) => path === `/rooms/${roomTypeId}/price-quote`,
+  );
 }
 
 describe('HotelPage', () => {
@@ -113,6 +154,7 @@ describe('HotelPage', () => {
     authUser = guestUser;
     hotelHandler = () => hotelDetail;
     reviewsHandler = () => reviewPage;
+    quoteHandler = (roomTypeId, query) => makeQuote(roomTypeId, query);
     postMock.mockResolvedValue(bookingResponse as never);
 
     getMock.mockImplementation(async (path, query) => {
@@ -124,6 +166,13 @@ describe('HotelPage', () => {
       }
       if (path === '/hotels/1/reviews') {
         return (await reviewsHandler((query ?? {}) as QueryParams)) as never;
+      }
+      const quoteMatch = /^\/rooms\/(\d+)\/price-quote$/.exec(path);
+      if (quoteMatch) {
+        return (await quoteHandler(
+          Number(quoteMatch[1]),
+          (query ?? {}) as QueryParams,
+        )) as never;
       }
       throw new Error(`Неожиданный GET ${path}`);
     });
@@ -160,12 +209,29 @@ describe('HotelPage', () => {
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText('Стандарт')).toBeInTheDocument();
     expect(within(dialog).getByText(/Минимум 2 номера/)).toBeInTheDocument();
-    expect(normalizeText(dialog.textContent)).toContain('30 000 ₽');
+    await waitFor(() => {
+      expect(normalizeText(dialog.textContent)).toContain('30 000 ₽');
+    });
+    expect(within(dialog).getByText('Стоимость по дням')).toBeInTheDocument();
+    expect(quoteCalls(101)).toEqual(
+      expect.arrayContaining([
+        expect.arrayContaining([
+          '/rooms/101/price-quote',
+          expect.objectContaining({
+            check_in: CHECK_IN,
+            check_out: CHECK_OUT,
+            rooms_count: 2,
+          }),
+        ]),
+      ]),
+    );
 
     await user.click(
       within(dialog).getByRole('button', { name: 'Увеличить количество номеров' }),
     );
-    expect(normalizeText(dialog.textContent)).toContain('45 000 ₽');
+    await waitFor(() => {
+      expect(normalizeText(dialog.textContent)).toContain('45 000 ₽');
+    });
     expect(within(dialog).getByText('3')).toBeInTheDocument();
 
     await user.click(within(dialog).getByRole('button', { name: 'Войти и забронировать' }));
@@ -193,13 +259,21 @@ describe('HotelPage', () => {
     await user.click(screen.getAllByRole('button', { name: 'Забронировать' })[0]);
     const dialog = await screen.findByRole('dialog');
 
-    expect(normalizeText(dialog.textContent)).toContain('30 000 ₽');
+    await waitFor(() => {
+      expect(normalizeText(dialog.textContent)).toContain('30 000 ₽');
+    });
     await user.click(
       within(dialog).getByRole('button', { name: 'Увеличить количество номеров' }),
     );
-    expect(normalizeText(dialog.textContent)).toContain('45 000 ₽');
+    await waitFor(() => {
+      expect(normalizeText(dialog.textContent)).toContain('45 000 ₽');
+    });
 
-    await user.click(within(dialog).getByRole('button', { name: 'Забронировать' }));
+    const confirmButton = within(dialog).getByRole('button', { name: 'Забронировать' });
+    await waitFor(() => {
+      expect(confirmButton).toBeEnabled();
+    });
+    await user.click(confirmButton);
 
     await waitFor(() => {
       expect(postMock).toHaveBeenCalledWith('/bookings', {
@@ -208,6 +282,7 @@ describe('HotelPage', () => {
         check_out: CHECK_OUT,
         guests: 3,
         rooms_count: 3,
+        promo_code: undefined,
       });
     });
 
@@ -239,7 +314,14 @@ describe('HotelPage', () => {
 
     await user.click(screen.getAllByRole('button', { name: 'Забронировать' })[0]);
     const dialog = await screen.findByRole('dialog');
-    await user.click(within(dialog).getByRole('button', { name: 'Забронировать' }));
+    await waitFor(() => {
+      expect(normalizeText(dialog.textContent)).toContain('30 000 ₽');
+    });
+    const confirmButton = within(dialog).getByRole('button', { name: 'Забронировать' });
+    await waitFor(() => {
+      expect(confirmButton).toBeEnabled();
+    });
+    await user.click(confirmButton);
 
     expect(
       await within(dialog).findByText('На выбранные даты нет свободных номеров'),
@@ -248,6 +330,86 @@ describe('HotelPage', () => {
       const calls = getMock.mock.calls.filter(([path]) => path === '/hotels/1');
       expect(calls.length).toBeGreaterThanOrEqual(2);
     });
+  });
+
+  it('показывает сезонную среднюю цену, бейдж и сезонный расчёт в модалке', async () => {
+    const seasonalRoom: RoomType = {
+      ...hotelDetail.room_types[0],
+      total_price: 45000,
+      base_total_price: 30000,
+      average_price_per_night: 7500,
+      has_seasonal_prices: true,
+    };
+    hotelHandler = () => ({
+      ...hotelDetail,
+      min_price: 7500,
+      room_types: [seasonalRoom, hotelDetail.room_types[1]],
+    });
+    quoteHandler = (roomTypeId, query) => {
+      const roomsCount = Math.max(1, Number(query.rooms_count ?? 1));
+      const basePrice = 5000;
+      const dailyPrices: DailyPrice[] = [0, 1, 2].map((offset) => ({
+        date: addDaysISO(CHECK_IN, offset),
+        base_price: basePrice,
+        price_per_night: 7500,
+        seasonal_price_id: 7,
+        seasonal_label: 'Новогодние праздники',
+      }));
+      const baseSubtotal = basePrice * 3 * roomsCount;
+      const subtotal = 7500 * 3 * roomsCount;
+      return {
+        room_type_id: roomTypeId,
+        check_in: CHECK_IN,
+        check_out: CHECK_OUT,
+        nights: 3,
+        rooms_count: roomsCount,
+        base_price_per_night: basePrice,
+        daily_prices: dailyPrices,
+        base_subtotal: baseSubtotal,
+        subtotal,
+        seasonal_adjustment: subtotal - baseSubtotal,
+        promo: null,
+        discount_amount: 0,
+        total_price: subtotal,
+      };
+    };
+    const user = userEvent.setup();
+    renderHotelPage();
+
+    expect(await screen.findByRole('heading', { name: 'Стандарт' })).toBeInTheDocument();
+    expect(screen.getByText('Сезонные цены')).toBeInTheDocument();
+    expect(screen.getByText('Базовая: 5 000 ₽')).toBeInTheDocument();
+    expect(screen.getAllByText('7 500 ₽').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('45 000 ₽')).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole('button', { name: 'Забронировать' })[0]);
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText('Стоимость по дням')).toBeInTheDocument();
+    expect(within(dialog).getByText('Сезонные цены учтены')).toBeInTheDocument();
+    expect(within(dialog).getAllByText('Сезонная цена').length).toBeGreaterThanOrEqual(1);
+    expect(within(dialog).getAllByText('Новогодние праздники').length).toBeGreaterThanOrEqual(1);
+    await waitFor(() => {
+      expect(normalizeText(dialog.textContent)).toContain('45 000 ₽');
+    });
+  });
+
+  it('показывает бейдж «Есть сезонные цены» и базовую цену, если средняя цена не задана', async () => {
+    const seasonalRoom: RoomType = {
+      ...hotelDetail.room_types[0],
+      total_price: null,
+      base_total_price: null,
+      average_price_per_night: null,
+      has_seasonal_prices: true,
+    };
+    hotelHandler = () => ({
+      ...hotelDetail,
+      room_types: [seasonalRoom],
+    });
+    renderHotelPage();
+
+    expect(await screen.findByRole('heading', { name: 'Стандарт' })).toBeInTheDocument();
+    expect(screen.getByText('Есть сезонные цены')).toBeInTheDocument();
+    expect(screen.getAllByText('5 000 ₽').length).toBeGreaterThanOrEqual(1);
   });
 
   it('загружает отзывы и догружает следующую страницу по кнопке «Показать ещё»', async () => {

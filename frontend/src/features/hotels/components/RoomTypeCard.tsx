@@ -26,7 +26,16 @@ export function RoomTypeCard({
   const requiredRooms = Math.max(1, Math.ceil(guests / Math.max(1, room.capacity)));
   const available = room.available_units;
   const canBook = available >= requiredRooms && available > 0;
-  const totalPrice = room.total_price ?? (nights > 0 ? room.price_per_night * nights : null);
+  const hasAveragePrice =
+    typeof room.average_price_per_night === 'number' &&
+    Number.isFinite(room.average_price_per_night);
+  const useAveragePrice = hasAveragePrice && nights > 0;
+  const displayPrice = useAveragePrice ? room.average_price_per_night! : room.price_per_night;
+  const hasSeasonalPrices = Boolean(room.has_seasonal_prices);
+  const seasonalApplied = hasSeasonalPrices && useAveragePrice;
+  const totalPrice =
+    room.total_price ??
+    (nights > 0 ? displayPrice * nights * requiredRooms : null);
 
   let availabilityHint: string | null = null;
   if (available <= 0) {
@@ -84,7 +93,22 @@ export function RoomTypeCard({
       </div>
 
       <div className="room-card__aside">
-        <Price value={room.price_per_night} perNight />
+        <div className="room-card__price">
+          <Price value={displayPrice} perNight />
+          {hasSeasonalPrices && (
+            <Badge
+              variant={seasonalApplied ? 'accent' : 'neutral'}
+              className="room-card__seasonal-badge"
+            >
+              {seasonalApplied ? 'Сезонные цены' : 'Есть сезонные цены'}
+            </Badge>
+          )}
+          {seasonalApplied && displayPrice !== room.price_per_night && (
+            <span className="room-card__base-price">
+              Базовая: {formatCurrency(room.price_per_night)}
+            </span>
+          )}
+        </div>
         {totalPrice !== null && nights > 0 && (
           <div className="room-card__total">
             <span>

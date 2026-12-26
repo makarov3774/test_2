@@ -192,4 +192,112 @@ describe('BookingsPage', () => {
       expect(screen.queryByRole('button', { name: 'Отменить бронирование' })).not.toBeInTheDocument();
     });
   });
+
+  it('показывает промокод со скидкой и раскрывает детализацию по дням', async () => {
+    localStorage.setItem('stayhub_token', 'guest-token');
+    const today = todayISO();
+    const detailed = makeBooking({
+      id: 21,
+      code: 'SH-3001',
+      subtotal: 16500,
+      base_subtotal: 15000,
+      discount_amount: 1500,
+      promo_code: 'SUMMER',
+      daily_prices: [
+        {
+          date: addDaysISO(today, 2),
+          base_price: 5000,
+          price_per_night: 5500,
+          seasonal_price_id: 1,
+          seasonal_label: 'Высокий сезон',
+        },
+        {
+          date: addDaysISO(today, 3),
+          base_price: 5000,
+          price_per_night: 5500,
+          seasonal_price_id: 1,
+          seasonal_label: 'Высокий сезон',
+        },
+        {
+          date: addDaysISO(today, 4),
+          base_price: 5000,
+          price_per_night: 5500,
+          seasonal_price_id: null,
+          seasonal_label: null,
+        },
+      ],
+    });
+    setupFetch([detailed]);
+    const user = userEvent.setup();
+
+    renderWithProviders(<BookingsPage />, { route: '/account/bookings' });
+
+    expect(await screen.findByText('Гранд Аврора')).toBeInTheDocument();
+    expect(screen.getByText('Промокод: SUMMER · скидка 1 500 ₽')).toBeInTheDocument();
+    expect(screen.getByText('15 000 ₽')).toBeInTheDocument();
+
+    const toggle = screen.getByRole('button', { name: 'Детализация стоимости' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    const controlsId = toggle.getAttribute('aria-controls');
+    expect(controlsId).toBeTruthy();
+    expect(
+      screen.queryByRole('region', { name: 'Детализация стоимости' }),
+    ).not.toBeInTheDocument();
+
+    await user.click(toggle);
+
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    const region = screen.getByRole('region', { name: 'Детализация стоимости' });
+    expect(document.getElementById(controlsId as string)).toContainElement(region);
+    expect(within(region).getByText('Проживание (3 ночи)')).toBeInTheDocument();
+    expect(within(region).getByText('Скидка по промокоду SUMMER')).toBeInTheDocument();
+    expect(within(region).getAllByText('Сезонная цена')).toHaveLength(2);
+    expect(within(region).getAllByText('Высокий сезон')).toHaveLength(2);
+    expect(within(region).getByText('Базовая стоимость')).toBeInTheDocument();
+
+    await user.click(toggle);
+
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(
+      screen.queryByRole('region', { name: 'Детализация стоимости' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('показывает промокод без скидки и не рисует фиктивную скидку', async () => {
+    localStorage.setItem('stayhub_token', 'guest-token');
+    setupFetch([
+      makeBooking({
+        id: 22,
+        code: 'SH-3002',
+        discount_amount: 0,
+        promo_code: 'FREE',
+        subtotal: 15000,
+        daily_prices: [],
+      }),
+    ]);
+
+    renderWithProviders(<BookingsPage />, { route: '/account/bookings' });
+
+    expect(await screen.findByText('Гранд Аврора')).toBeInTheDocument();
+    expect(screen.getByText('Промокод: FREE')).toBeInTheDocument();
+    expect(screen.queryByText(/скидка/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Детализация стоимости' }),
+    ).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('рендерит устаревшую бронь без новых полей и не падает', async () => {
+    localStorage.setItem('stayhub_token', 'guest-token');
+    setupFetch([makeBooking({ id: 23, code: 'SH-LEGACY' })]);
+
+    renderWithProviders(<BookingsPage />, { route: '/account/bookings' });
+
+    expect(await screen.findByText('Гранд Аврора')).toBeInTheDocument();
+    expect(screen.getByText('Код брони: SH-LEGACY')).toBeInTheDocument();
+    expect(screen.getByText('15 000 ₽')).toBeInTheDocument();
+    expect(screen.queryByText(/Промокод/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Детализация стоимости' }),
+    ).not.toBeInTheDocument();
+  });
 });
