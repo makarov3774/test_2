@@ -49,11 +49,14 @@ stayhub/
 │   │   │   ├── bookings.py
 │   │   │   ├── reviews.py
 │   │   │   ├── owner_hotels.py
+│   │   │   ├── pricing.py
 │   │   │   └── owner_dashboard.py
 │   │   └── services/            # бизнес-логика и транзакции
 │   │       ├── auth_service.py
 │   │       ├── hotel_service.py
 │   │       ├── owner_hotel_service.py
+│   │       ├── pricing_service.py
+│   │       ├── owner_pricing_service.py
 │   │       ├── booking_service.py
 │   │       ├── availability_service.py
 │   │       ├── review_service.py
@@ -63,7 +66,7 @@ stayhub/
 │   │   ├── script.py.mako
 │   │   └── versions/
 │   │       ├── 0001_initial.py
-│   │       └── 0002_seasonal_prices_promo_codes.py
+│   │       └── 0002_seasonal_prices_promos.py
 │   ├── alembic.ini
 │   ├── tests/                   # pytest-тесты (по агентам, см. §9)
 │   ├── requirements.txt
@@ -498,7 +501,7 @@ BEGIN;
 | Переменная | Назначение | Пример/значение по умолчанию |
 |---|---|---|
 | `DATABASE_URL` | async DSN SQLAlchemy | `postgresql+asyncpg://stayhub:stayhub@db:5432/stayhub` |
-| `JWT_SECRET` | секрет подписи JWT (HS256) | обязателен, генерируется для каждого окружения |
+| `JWT_SECRET` | секрет подписи JWT (HS256) | dev-дефолт в `config.py`/compose; обязателен к замене в production |
 | `JWT_ALGORITHM` | алгоритм JWT | `HS256` |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | срок жизни токена | `1440` (24 часа) |
 | `CORS_ORIGINS` | разрешённые origin'ы через запятую | dev default `http://localhost:5173`; compose `http://localhost:3000,http://localhost:8000` |
@@ -534,7 +537,7 @@ BEGIN;
 
 ### E2E smoke
 
-- `scripts/smoke.py` — HTTP-проверка живого стенда (stdlib, без внешних зависимостей): health/docs, регистрация/вход, каталог/фильтры, карточка отеля, избранное, бронирование/отмена, отзыв, owner-эндпоинты и статистика. Запуск: `python scripts/smoke.py --base-url http://localhost:8000` (в Docker можно `--base-url http://localhost:3000`, чтобы проверить и nginx-проксирование `/api`).
+- `scripts/smoke.py` — HTTP-проверка живого стенда (stdlib, без внешних зависимостей): health/docs, регистрация/вход, каталог/фильтры, карточка отеля с датами, избранное, бронирование/отмена, отзыв, owner-эндпоинты и статистика, сезонные цены, промокоды `percent`/`fixed`, публичный `price-quote`, бронь со снимком и `used_count`, неизменность снимка после изменения/удаления сезонной цены и промокода, новые метрики `gross_revenue`/`discounts_total`/`bookings_with_promo_count`. Запуск: `python scripts/smoke.py --base-url http://localhost:8000` (в Docker можно `--base-url http://localhost:3000`, чтобы проверить и nginx-проксирование `/api`).
 
 ## 12. Границы MVP
 
